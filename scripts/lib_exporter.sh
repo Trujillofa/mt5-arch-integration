@@ -29,13 +29,24 @@ exporter_snapshot_pids() {
   python3 "$REPO_ROOT/scripts/exporter_guard.py" pids "$prefix" | cut -d: -f1 | paste -sd, -
 }
 
+exporter_run_start_ticks() {
+  python3 - <<'PY'
+import os
+print(int(float(open("/proc/uptime", encoding="utf-8").read().split()[0]) * os.sysconf("SC_CLK_TCK")))
+PY
+}
+
 exporter_cleanup_own_terminals() {
   local prefix="$1"
   local exclude="${2:-}"
   local marker="${3:-}"
+  local min_starttime="${4:-}"
   local args=(cleanup "$prefix" --exclude "$exclude")
   if [[ -n "$marker" ]]; then
     args+=(--marker "$marker")
+  fi
+  if [[ -n "$min_starttime" ]]; then
+    args+=(--min-starttime "$min_starttime")
   fi
   python3 "$REPO_ROOT/scripts/exporter_guard.py" "${args[@]}" || die "failed to clean up exporter terminal64 in $prefix"
 }

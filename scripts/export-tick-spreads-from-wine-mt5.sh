@@ -79,10 +79,17 @@ for line in text.replace("\r", "").split("\n"):
 PY
 )
 [[ -n "$LOGIN" && -n "$SERVER" ]] || die "could not read Login/Server from common.ini"
+if [[ -n "${EXPECT_LOGIN:-}" ]]; then
+  [[ "$LOGIN" == "$EXPECT_LOGIN" ]] || die "login mismatch: common.ini=$LOGIN expected=$EXPECT_LOGIN"
+fi
+if [[ -n "${EXPECT_SERVER:-}" ]]; then
+  [[ "$SERVER" == "$EXPECT_SERVER" ]] || die "server mismatch: common.ini=$SERVER expected=$EXPECT_SERVER"
+fi
 
 OUT_DIR="$MT5_DIR/MQL5/Files/mt5_arch/costs"
 mkdir -p "$OUT_DIR"
 RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+CONFIG_NAME="export_ticks_${RUN_ID}.ini"
 EXPORT_MARK_START="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 PRE_EXPORT_EPOCH=$(date +%s)
 PRE_EXPORT_EPOCH=$((PRE_EXPORT_EPOCH - 1))
@@ -112,12 +119,12 @@ challenge = {
 print("challenge", run_id, broker)
 PY
 
-python3 - "$MT5_DIR" "$LOGIN" "$SERVER" "$BROKER" "$SYMBOLS" "$DAYS" "$MAXBARS" <<'PY'
+python3 - "$MT5_DIR" "$LOGIN" "$SERVER" "$BROKER" "$SYMBOLS" "$DAYS" "$MAXBARS" "$CONFIG_NAME" <<'PY'
 import sys
 from pathlib import Path
 
 mt5 = Path(sys.argv[1])
-login, server, broker, symbols, days, maxbars = sys.argv[2:8]
+login, server, broker, symbols, days, maxbars, config_name = sys.argv[2:9]
 text = f"""[Common]
 Login={login}
 Server={server}
@@ -138,7 +145,7 @@ Period=H1
 ScriptParameters=ExportTickSpreads.set
 ShutdownTerminal=1
 """.replace("\n", "\r\n")
-(mt5 / "export_ticks.ini").write_bytes(text.encode("ascii"))
+(mt5 / config_name).write_bytes(text.encode("ascii"))
 
 set_body = f"""InpBroker={broker}
 InpSymbols={symbols}
@@ -156,15 +163,16 @@ print("ini/set ok")
 PY
 
 info "Running tick-spread export (timeout ${TIMEOUT_S}s) run_id=$RUN_ID ..."
+RUN_START_TICKS="$(exporter_run_start_ticks)"
 cd "$MT5_DIR"
 export WINEDEBUG=-all WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d11=b;d3d12=b;dxgi=b}"
 set +e
 export_no_xi2_preload
-timeout "$TIMEOUT_S" wine ./terminal64.exe /portable /config:export_ticks.ini
+timeout "$TIMEOUT_S" wine ./terminal64.exe /portable "/config:${CONFIG_NAME}"
 rc=$?
 set -e
 info "wine exit_code=$rc"
-exporter_cleanup_own_terminals "$WINEPREFIX" "$PRE_EXPORT_PIDS" "export_ticks.ini" || true
+exporter_cleanup_own_terminals "$WINEPREFIX" "$PRE_EXPORT_PIDS" "$CONFIG_NAME" "$RUN_START_TICKS"
 EXPORT_MARK_END="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 python3 - "$OUT_DIR" "$REPO_ROOT" "$RUN_ID" "$LOGIN" "$SERVER" "$BROKER" "$WINEPREFIX" "$MT5_DIR" "$PRE_EXPORT_EPOCH" "$rc" "$EXPORT_MARK_START" "$EXPORT_MARK_END" <<'PY'
@@ -200,20 +208,28 @@ if complete:
         errs.append("clock_rule_mismatch")
     if complete.get("clock_rule_version") != 1:
         errs.append("clock_rule_version_mismatch")
-    if complete.get("copy_errors") not in (0, None):
+    if complete.get("copy_errors") != 0:
         errs.append("complete_copy_errors")
-    if complete.get("failed_days") not in (0, None):
+    if complete.get("failed_days") != 0:
         errs.append("complete_failed_days")
-    if complete.get("weekday_zero_days") not in (0, None):
+    if complete.get("weekday_zero_days") != 0:
         errs.append("complete_weekday_zero_days")
+    if complete.get("invalid_quotes") != 0:
+        errs.append("complete_invalid_quotes")
+    if complete.get("symbols_skipped") != []:
+        errs.append("complete_symbols_skipped")
+    if not isinstance(complete.get("coverage"), list) or not complete.get("coverage"):
+        errs.append("complete_missing_coverage")
     if not complete.get("ok"):
         errs.append("complete_ok_false")
     if not complete.get("terminal_connected"):
         errs.append("complete_not_connected")
     if complete.get("run_id") != run_id:
         errs.append("run_id_mismatch")
-    if not complete.get("account_login") or not complete.get("account_server"):
-        errs.append("complete_missing_account")
+    if str(complete.get("account_login")) != str(login):
+        errs.append("account_login_mismatch")
+    if complete.get("account_server") != server:
+        errs.append("account_server_mismatch")
     if complete.get("broker") != broker:
         errs.append("complete_broker_mismatch")
     if "challenge_echo" not in complete:
@@ -301,11 +317,11 @@ if errs:
 
 dest_dir = repo / "results" / "broker_costs" / "exports" / broker
 dest_dir.mkdir(parents=True, exist_ok=True)
-dest_csv = dest_dir / csv_path.name
+dest_csv = dest_dir / f"{csv_path.stem}_{run_id}{csv_path.suffix}"
 tmp_csv = dest_csv.with_name(f".{dest_csv.name}.{run_id}.tmp")
 tmp_csv.write_bytes(csv_path.read_bytes())
 tmp_csv.replace(dest_csv)
-dest_hist = dest_dir / hist_path.name
+dest_hist = dest_dir / f"{hist_path.stem}_{run_id}{hist_path.suffix}"
 tmp_hist = dest_hist.with_name(f".{dest_hist.name}.{run_id}.tmp")
 tmp_hist.write_bytes(hist_path.read_bytes())
 tmp_hist.replace(dest_hist)
@@ -322,8 +338,12 @@ manifest.update({
     "wine_exit_code": rc,
     "export_started_utc": started,
     "export_finished_utc": finished,
+    "source_csv_file": complete.get("csv_file"),
+    "csv_file": dest_csv.name,
     "csv_path": str(csv_path),
     "csv_copy": str(dest_csv),
+    "source_hist_file": complete.get("hist_file"),
+    "hist_file": dest_hist.name,
     "hist_path": str(hist_path),
     "hist_copy": str(dest_hist),
 })

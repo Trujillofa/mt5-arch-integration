@@ -100,6 +100,11 @@ string g_symbols_requested[];
 double g_commission_per_lot = -1.0;
 long   g_commission_samples = 0;
 string g_commission_source = "null";
+string g_commission_basis = "unknown";
+long   g_commission_multiplier = 0;
+string g_daily_symbol[];
+string g_daily_date[];
+string g_daily_status[];
 
 string g_cov_symbol[];
 long   g_cov_requested_days[];
@@ -327,11 +332,38 @@ string CoverageJson()
    return out + "]";
   }
 
+void AddDaily(const string symbol, const datetime day, const string status)
+  {
+   int n = ArraySize(g_daily_symbol);
+   ArrayResize(g_daily_symbol, n + 1);
+   ArrayResize(g_daily_date, n + 1);
+   ArrayResize(g_daily_status, n + 1);
+   g_daily_symbol[n] = symbol;
+   g_daily_date[n] = TimeToString(day, TIME_DATE);
+   g_daily_status[n] = status;
+  }
+
+string DailyCoverageJson()
+  {
+   string out = "[";
+   int n = ArraySize(g_daily_symbol);
+   for(int i = 0; i < n; i++)
+     {
+      if(i > 0)
+         out += ",";
+      out += "{\"symbol\":\"" + JEsc(g_daily_symbol[i]) + "\",\"date\":\"" +
+             JEsc(g_daily_date[i]) + "\",\"status\":\"" + JEsc(g_daily_status[i]) + "\"}";
+     }
+   return out + "]";
+  }
+
 void ReadCommission()
   {
    g_commission_per_lot = -1.0;
    g_commission_samples = 0;
    g_commission_source = "null";
+   g_commission_basis = "unknown";
+   g_commission_multiplier = 0;
    datetime now = TimeCurrent();
    datetime from = now - (datetime)(90L * 24L * 3600L);
    if(!HistorySelect(from, now))
@@ -340,8 +372,13 @@ void ReadCommission()
       return;
      }
    int total = HistoryDealsTotal();
-   double vals[];
+   double all_vals[];
+   double entry_vals[];
+   double exit_vals[];
    int n = 0;
+   int entry_nonzero = 0;
+   int exit_nonzero = 0;
+   int other_nonzero = 0;
    for(int i = 0; i < total; i++)
      {
       ulong ticket = HistoryDealGetTicket(i);
@@ -350,24 +387,108 @@ void ReadCommission()
       double vol = HistoryDealGetDouble(ticket, DEAL_VOLUME);
       if(vol <= 0.0)
          continue;
-      double comm = HistoryDealGetDouble(ticket, DEAL_COMMISSION);
+      double comm = MathAbs(HistoryDealGetDouble(ticket, DEAL_COMMISSION)) / vol;
       int idx = n;
-      ArrayResize(vals, idx + 1);
-      vals[idx] = MathAbs(comm) / vol;
+      ArrayResize(all_vals, idx + 1);
+      all_vals[idx] = comm;
       n++;
+      if(comm > 0.0)
+        {
+         long entry = HistoryDealGetInteger(ticket, DEAL_ENTRY);
+         if(entry == DEAL_ENTRY_IN)
+           {
+            entry_nonzero++;
+            int en = ArraySize(entry_vals);
+            ArrayResize(entry_vals, en + 1);
+            entry_vals[en] = comm;
+           }
+         else if(entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_OUT_BY)
+           {
+            exit_nonzero++;
+            int xn = ArraySize(exit_vals);
+            ArrayResize(exit_vals, xn + 1);
+            exit_vals[xn] = comm;
+           }
+         else
+            other_nonzero++;
+        }
      }
    if(n <= 0)
      {
       g_commission_source = "null";
+      g_commission_basis = "unknown";
+      g_commission_multiplier = 0;
       Print("ReadCommission no deals in last 90 days -> commission null");
       return;
      }
-   ArraySort(vals);
-   g_commission_per_lot = MedianSorted(vals, n);
-   g_commission_samples = n;
+   ArraySort(all_vals);
+   double median_all = MedianSorted(all_vals, n);
    g_commission_source = "deals";
-   Print("ReadCommission samples=", n, " median_abs_usd_per_lot_per_side=",
-         DoubleToString(g_commission_per_lot, 6));
+   g_commission_samples = n;
+   if(entry_nonzero == 0 && exit_nonzero == 0 && other_nonzero == 0)
+     {
+      g_commission_per_lot = 0.0;
+      g_commission_basis = "per_side";
+      g_commission_multiplier = 2;
+      Print("ReadCommission all deal commissions zero -> verified zero per_side");
+      return;
+     }
+   if(other_nonzero > 0)
+     {
+      g_commission_per_lot = median_all;
+      g_commission_basis = "mixed";
+      g_commission_multiplier = 0;
+      Print("ReadCommission ambiguous commission on other deal entries -> mixed");
+      return;
+     }
+   if(entry_nonzero > 0 && exit_nonzero > 0)
+     {
+      ArraySort(entry_vals);
+      ArraySort(exit_vals);
+      double med_in = MedianSorted(entry_vals, entry_nonzero);
+      double med_out = MedianSorted(exit_vals, exit_nonzero);
+      double maxv = MathMax(med_in, med_out);
+      double diff = MathAbs(med_in - med_out);
+      if(maxv > 0.0 && diff <= 0.05 * maxv)
+        {
+         g_commission_per_lot = median_all;
+         g_commission_basis = "per_side";
+         g_commission_multiplier = 2;
+         Print("ReadCommission entry/exit consistent -> per_side med_in=", med_in,
+               " med_out=", med_out);
+        }
+      else
+        {
+         g_commission_per_lot = median_all;
+         g_commission_basis = "mixed";
+         g_commission_multiplier = 0;
+         Print("ReadCommission entry/exit commission differs -> mixed med_in=", med_in,
+               " med_out=", med_out);
+        }
+      return;
+     }
+   if(entry_nonzero > 0 && exit_nonzero == 0)
+     {
+      ArraySort(entry_vals);
+      g_commission_per_lot = MedianSorted(entry_vals, entry_nonzero);
+      g_commission_basis = "round_trip";
+      g_commission_multiplier = 1;
+      Print("ReadCommission entry-only commission -> round_trip samples=", entry_nonzero);
+      return;
+     }
+   if(exit_nonzero > 0 && entry_nonzero == 0)
+     {
+      ArraySort(exit_vals);
+      g_commission_per_lot = MedianSorted(exit_vals, exit_nonzero);
+      g_commission_basis = "round_trip";
+      g_commission_multiplier = 1;
+      Print("ReadCommission exit-only commission -> round_trip samples=", exit_nonzero);
+      return;
+     }
+   g_commission_per_lot = median_all;
+   g_commission_basis = "mixed";
+   g_commission_multiplier = 0;
+   Print("ReadCommission unable to classify commission basis -> mixed");
   }
 
 void WriteCompletion(const bool ok, const string broker,
@@ -408,6 +529,7 @@ void WriteCompletion(const bool ok, const string broker,
    j += "\"symbols_ok\":" + StringArrayJson(g_ok_symbols) + ",";
    j += "\"symbols_skipped\":" + StringArrayJson(g_skip_symbols) + ",";
    j += "\"coverage\":" + CoverageJson() + ",";
+   j += "\"daily_coverage\":" + DailyCoverageJson() + ",";
    j += "\"copy_errors\":" + IntegerToString(g_total_copy_errors) + ",";
    j += "\"failed_days\":" + IntegerToString(g_total_failed_days) + ",";
    j += "\"weekday_zero_days\":" + IntegerToString(g_total_weekday_zero) + ",";
@@ -425,8 +547,8 @@ void WriteCompletion(const bool ok, const string broker,
    else
       j += DoubleToString(g_commission_per_lot, 6) + ",";
    j += "\"commission_samples\":" + IntegerToString(g_commission_samples) + ",";
-   j += "\"commission_basis\":\"per_side\",";
-   j += "\"commission_round_trip_multiplier\":2,";
+   j += "\"commission_basis\":\"" + JEsc(g_commission_basis) + "\",";
+   j += "\"commission_round_trip_multiplier\":" + IntegerToString(g_commission_multiplier) + ",";
    j += "\"commission_currency\":\"" + JEsc(account_currency) + "\",";
    j += "\"commission_source\":";
    if(g_commission_source == "deals")
@@ -490,23 +612,32 @@ bool ExportSymbol(const string broker, const string requested,
       MqlTick ticks[];
       ResetLastError();
       int copied = CopyTicksRange(resolved, ticks, COPY_TICKS_INFO, from_msc, to_msc);
-      if(copied < 0)
+      int copy_err = GetLastError();
+      if(copied < 0 || copy_err != 0)
         {
          failed_days++;
+         AddDaily(requested, day, "failed");
          Print("CopyTicksRange fail ", resolved, " day=", TimeToString(day, TIME_DATE),
-               " err=", GetLastError());
+               " copied=", copied, " err=", copy_err);
          continue;
         }
       if(copied == 0)
         {
          int dow = DayOfWeekOf(day);
          if(dow == 0 || dow == 6)
+           {
             weekend_closed++;
+            AddDaily(requested, day, "weekend_closed");
+           }
          else
+           {
             weekday_zero++;
+            AddDaily(requested, day, "weekday_zero");
+           }
          continue;
         }
       long day_valid = 0;
+      long day_invalid = 0;
       for(int ti = 0; ti < copied; ti++)
         {
          double bid = ticks[ti].bid;
@@ -514,6 +645,7 @@ bool ExportSymbol(const string broker, const string requested,
          if(bid <= 0.0 || ask <= 0.0 || ask < bid)
            {
             invalid_quotes++;
+            day_invalid++;
             continue;
            }
          datetime server_time = (datetime)(ticks[ti].time_msc / 1000UL);
@@ -530,14 +662,26 @@ bool ExportSymbol(const string broker, const string requested,
          day_valid++;
         }
       if(day_valid > 0)
+        {
          days_with_ticks++;
+         if(day_invalid > 0)
+            AddDaily(requested, day, "invalid_quotes");
+         else
+            AddDaily(requested, day, "ok");
+        }
       else
         {
          int dow = DayOfWeekOf(day);
          if(dow == 0 || dow == 6)
+           {
             weekend_closed++;
+            AddDaily(requested, day, "weekend_closed");
+           }
          else
+           {
             weekday_zero++;
+            AddDaily(requested, day, "invalid_quotes");
+           }
         }
      }
 
@@ -643,8 +787,9 @@ void OnStart()
      }
 
    datetime now = TimeCurrent();
-   datetime to_day = StartOfDay(now);
-   datetime from_day = StartOfDay(now - (datetime)((long)InpDays * 86400L));
+   // Exactly InpDays completed server dates; exclude the unfinished current day.
+   datetime to_day = StartOfDay(now) - 86400;
+   datetime from_day = to_day - (datetime)((long)(InpDays - 1) * 86400L);
 
    string csv_name = "tick_spreads_" + broker + "_" + DateTag(from_day) + "_" +
                      DateTag(to_day) + ".csv";

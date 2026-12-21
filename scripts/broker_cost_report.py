@@ -22,7 +22,10 @@ import csv
 import hashlib
 import json
 import math
+import shutil
 import sys
+import tempfile
+import uuid
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -165,8 +168,8 @@ def load_tick_spread_csv(path: Path) -> list[dict[str, Any]]:
                 raise CostReportError(f"line {line}: invalid utc_hour {row['utc_hour']}")
             if row["weekday"] < 1 or row["weekday"] > 7:
                 raise CostReportError(f"line {line}: invalid weekday {row['weekday']}")
-            if row["tick_count"] < 0:
-                raise CostReportError(f"line {line}: negative tick_count")
+            if row["tick_count"] <= 0:
+                raise CostReportError(f"line {line}: tick_count must be positive")
             if row["point"] <= 0 or row["contract_size"] <= 0 or row["digits"] < 0:
                 raise CostReportError(f"line {line}: invalid contract metadata")
             rows.append(row)
@@ -195,8 +198,8 @@ def load_histogram_csv(path: Path) -> list[dict[str, Any]]:
             }
             if row["utc_hour"] < 0 or row["utc_hour"] > 23:
                 raise CostReportError(f"line {line}: invalid utc_hour")
-            if row["count"] < 0:
-                raise CostReportError(f"line {line}: negative histogram count")
+            if row["count"] <= 0:
+                raise CostReportError(f"line {line}: histogram count must be positive")
             rows.append(row)
     return rows
 
@@ -205,7 +208,16 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _verify_manifest_export(broker_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]] | None]:
+def _require_int(mapping: dict[str, Any], key: str, where: str, *, minimum: int = 0) -> int:
+    value = mapping.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise CostReportError(f"{where}: invalid/missing {key}={value!r}")
+    return value
+
+
+def _verify_manifest_export(
+    broker_dir: Path,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     manifest_path = broker_dir / "tick_spreads_complete.json"
     if not manifest_path.is_file():
         raise CostReportError(f"{broker_dir}: missing tick_spreads_complete.json")
@@ -220,19 +232,93 @@ def _verify_manifest_export(broker_dir: Path) -> tuple[dict[str, Any], list[dict
         raise CostReportError(f"{broker_dir}: clock_rule_version mismatch")
     if manifest.get("ok") is not True:
         raise CostReportError(f"{broker_dir}: completion ok != true")
-    for key in ("copy_errors", "failed_days", "weekday_zero_days"):
-        if manifest.get(key, 0) != 0:
+    for key in ("copy_errors", "failed_days", "weekday_zero_days", "invalid_quotes"):
+        if _require_int(manifest, key, str(broker_dir)) != 0:
             raise CostReportError(f"{broker_dir}: incomplete export {key}={manifest.get(key)!r}")
     if manifest.get("symbols_skipped"):
         raise CostReportError(f"{broker_dir}: skipped symbols {manifest.get('symbols_skipped')!r}")
+
+    requested = manifest.get("symbols_requested")
+    if not isinstance(requested, list) or not requested or not all(isinstance(s, str) and s for s in requested):
+        raise CostReportError(f"{broker_dir}: missing/invalid symbols_requested")
+    if len(set(requested)) != len(requested):
+        raise CostReportError(f"{broker_dir}: duplicate symbols_requested")
+
     coverage = manifest.get("coverage")
     if not isinstance(coverage, list) or not coverage:
         raise CostReportError(f"{broker_dir}: missing coverage table")
+    coverage_by_symbol: dict[str, dict[str, Any]] = {}
+    required_cov = (
+        "symbol",
+        "requested_days",
+        "days_with_ticks",
+        "weekend_closed_days",
+        "weekday_zero_days",
+        "failed_days",
+        "invalid_quotes",
+        "ticks",
+        "eligible",
+    )
     for entry in coverage:
-        if not isinstance(entry, dict) or not entry.get("eligible"):
-            raise CostReportError(f"{broker_dir}: ineligible coverage entry {entry!r}")
-        if int(entry.get("failed_days", 0)) != 0 or int(entry.get("weekday_zero_days", 0)) != 0:
-            raise CostReportError(f"{broker_dir}: coverage gap in {entry.get('symbol')!r}")
+        if not isinstance(entry, dict):
+            raise CostReportError(f"{broker_dir}: invalid coverage entry {entry!r}")
+        missing = [k for k in required_cov if k not in entry]
+        if missing:
+            raise CostReportError(f"{broker_dir}: coverage entry missing {missing}")
+        symbol = entry["symbol"]
+        if not isinstance(symbol, str) or not symbol or symbol in coverage_by_symbol:
+            raise CostReportError(f"{broker_dir}: invalid/duplicate coverage symbol {symbol!r}")
+        if entry.get("eligible") is not True:
+            raise CostReportError(f"{broker_dir}: ineligible coverage entry {symbol!r}")
+        req_days = _require_int(entry, "requested_days", f"coverage {symbol}", minimum=1)
+        with_ticks = _require_int(entry, "days_with_ticks", f"coverage {symbol}")
+        weekend = _require_int(entry, "weekend_closed_days", f"coverage {symbol}")
+        weekday_zero = _require_int(entry, "weekday_zero_days", f"coverage {symbol}")
+        failed = _require_int(entry, "failed_days", f"coverage {symbol}")
+        invalid = _require_int(entry, "invalid_quotes", f"coverage {symbol}")
+        ticks = _require_int(entry, "ticks", f"coverage {symbol}", minimum=1)
+        if failed != 0 or weekday_zero != 0 or invalid != 0 or with_ticks <= 0:
+            raise CostReportError(f"{broker_dir}: coverage gap in {symbol!r}")
+        if with_ticks + weekend + weekday_zero + failed != req_days:
+            raise CostReportError(
+                f"{broker_dir}: coverage day accounting mismatch for {symbol!r}: "
+                f"{with_ticks}+{weekend}+{weekday_zero}+{failed} != {req_days}"
+            )
+        if ticks <= 0:
+            raise CostReportError(f"{broker_dir}: zero coverage ticks for {symbol!r}")
+        coverage_by_symbol[symbol] = entry
+
+    if set(coverage_by_symbol) != set(requested):
+        raise CostReportError(
+            f"{broker_dir}: requested/coverage symbol mismatch "
+            f"requested={sorted(requested)} coverage={sorted(coverage_by_symbol)}"
+        )
+    daily = manifest.get("daily_coverage")
+    if daily is not None:
+        if not isinstance(daily, list) or not daily:
+            raise CostReportError(f"{broker_dir}: invalid daily_coverage")
+        daily_counts: dict[str, int] = defaultdict(int)
+        for item in daily:
+            if not isinstance(item, dict):
+                raise CostReportError(f"{broker_dir}: invalid daily_coverage entry")
+            symbol = item.get("symbol")
+            date = item.get("date")
+            status = item.get("status")
+            if not isinstance(symbol, str) or symbol not in coverage_by_symbol:
+                raise CostReportError(f"{broker_dir}: daily_coverage unknown symbol {symbol!r}")
+            if not isinstance(date, str) or not date:
+                raise CostReportError(f"{broker_dir}: daily_coverage missing date")
+            if status not in ("ok", "weekend_closed"):
+                raise CostReportError(
+                    f"{broker_dir}: daily_coverage bad status {status!r} for {symbol} {date}"
+                )
+            daily_counts[symbol] += 1
+        for symbol, entry in coverage_by_symbol.items():
+            if daily_counts.get(symbol, 0) != entry["requested_days"]:
+                raise CostReportError(
+                    f"{broker_dir}: daily_coverage count {daily_counts.get(symbol, 0)} != "
+                    f"requested_days {entry['requested_days']} for {symbol!r}"
+                )
 
     csv_name = str(manifest.get("csv_file") or "").strip()
     if not csv_name:
@@ -249,20 +335,68 @@ def _verify_manifest_export(broker_dir: Path) -> tuple[dict[str, Any], list[dict
         raise CostReportError(
             f"{broker_dir}: row count mismatch csv={len(rows)} manifest={expected_rows!r}"
         )
-
-    hist_rows: list[dict[str, Any]] | None = None
-    hist_name = str(manifest.get("hist_file") or "").strip()
-    if hist_name:
-        hist_path = broker_dir / Path(hist_name).name
-        if not hist_path.is_file():
-            raise CostReportError(f"{broker_dir}: missing histogram CSV {hist_path.name}")
-        if manifest.get("hist_sha256") != _sha256(hist_path):
-            raise CostReportError(f"{broker_dir}: hist_sha256 mismatch")
-        hist_rows = load_histogram_csv(hist_path)
-        expected_hist = manifest.get("hist_rows")
-        if not isinstance(expected_hist, int) or len(hist_rows) != expected_hist:
+    row_symbols = {r["symbol"] for r in rows}
+    if row_symbols != set(requested):
+        raise CostReportError(
+            f"{broker_dir}: exported symbols {sorted(row_symbols)} != requested {sorted(requested)}"
+        )
+    summary_ticks_by_symbol: dict[str, int] = defaultdict(int)
+    summary_bucket_ticks: dict[tuple[str, int, int], int] = {}
+    for row in rows:
+        key = (row["symbol"], row["weekday"], row["utc_hour"])
+        if key in summary_bucket_ticks:
+            raise CostReportError(f"{broker_dir}: duplicate summary bucket {key}")
+        summary_bucket_ticks[key] = row["tick_count"]
+        summary_ticks_by_symbol[row["symbol"]] += row["tick_count"]
+    for symbol, entry in coverage_by_symbol.items():
+        if summary_ticks_by_symbol.get(symbol, 0) != entry["ticks"]:
             raise CostReportError(
-                f"{broker_dir}: histogram row mismatch csv={len(hist_rows)} manifest={expected_hist!r}"
+                f"{broker_dir}: summary ticks {summary_ticks_by_symbol.get(symbol, 0)} != "
+                f"coverage ticks {entry['ticks']} for {symbol!r}"
+            )
+
+    hist_name = str(manifest.get("hist_file") or "").strip()
+    if not hist_name:
+        raise CostReportError(f"{broker_dir}: missing histogram CSV (required for pooled stats)")
+    hist_path = broker_dir / Path(hist_name).name
+    if not hist_path.is_file():
+        raise CostReportError(f"{broker_dir}: missing histogram CSV {hist_path.name}")
+    if manifest.get("hist_sha256") != _sha256(hist_path):
+        raise CostReportError(f"{broker_dir}: hist_sha256 mismatch")
+    hist_rows = load_histogram_csv(hist_path)
+    expected_hist = manifest.get("hist_rows")
+    if not isinstance(expected_hist, int) or len(hist_rows) != expected_hist:
+        raise CostReportError(
+            f"{broker_dir}: histogram row mismatch csv={len(hist_rows)} manifest={expected_hist!r}"
+        )
+    hist_bucket_counts: dict[tuple[str, int, int], int] = defaultdict(int)
+    hist_identities: set[tuple[str, int, int, float]] = set()
+    hist_ticks_by_symbol: dict[str, int] = defaultdict(int)
+    for h in hist_rows:
+        bucket = (h["symbol"], h["weekday"], h["utc_hour"])
+        identity = (*bucket, h["spread_bin_pips"])
+        if identity in hist_identities:
+            raise CostReportError(f"{broker_dir}: duplicate histogram identity {identity}")
+        hist_identities.add(identity)
+        if bucket not in summary_bucket_ticks:
+            raise CostReportError(f"{broker_dir}: histogram bucket missing from summary {bucket}")
+        hist_bucket_counts[bucket] += h["count"]
+        hist_ticks_by_symbol[h["symbol"]] += h["count"]
+    if set(hist_bucket_counts) != set(summary_bucket_ticks):
+        raise CostReportError(
+            f"{broker_dir}: histogram buckets do not match summary buckets"
+        )
+    for bucket, count in hist_bucket_counts.items():
+        if count != summary_bucket_ticks[bucket]:
+            raise CostReportError(
+                f"{broker_dir}: histogram count {count} != summary tick_count "
+                f"{summary_bucket_ticks[bucket]} for {bucket}"
+            )
+    for symbol, entry in coverage_by_symbol.items():
+        if hist_ticks_by_symbol.get(symbol, 0) != entry["ticks"]:
+            raise CostReportError(
+                f"{broker_dir}: histogram ticks {hist_ticks_by_symbol.get(symbol, 0)} != "
+                f"coverage ticks {entry['ticks']} for {symbol!r}"
             )
     return manifest, rows, hist_rows
 
@@ -301,23 +435,41 @@ def pip_value_usd_per_lot(
     raise CostReportError(f"{symbol}: unsupported quote currency {quote!r}")
 
 
+def _load_clock_rule_status(broker: str, rules_path: Path | None = None) -> dict[str, Any]:
+    """Load shared clock-rule evidence status from broker_install_dirs.json."""
+    loc = rules_path or (REPO_ROOT / "config" / "broker_install_dirs.json")
+    try:
+        data = json.loads(loc.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"status": "unknown", "evidence": None, "version": None}
+    rules = data.get("_server_tz_rules") if isinstance(data, dict) else None
+    if not isinstance(rules, dict):
+        return {"status": "unknown", "evidence": None, "version": None}
+    raw = rules.get(broker.lower()) or rules.get(broker)
+    if not isinstance(raw, dict):
+        return {"status": "unknown", "evidence": None, "version": None}
+    rule = raw.get("server_tz_rule") if isinstance(raw.get("server_tz_rule"), dict) else raw
+    status = rule.get("status", "unverified")
+    if status not in ("verified", "unverified", "contradictory"):
+        status = "unknown"
+    evidence = rule.get("evidence") or rule.get("evidence_id")
+    version = rule.get("rule_version", 1)
+    return {"status": status, "evidence": evidence, "version": version}
+
+
 def _resolve_commission(
     manifest: dict[str, Any], broker_dir: Path
-) -> tuple[float | None, str | None, str]:
-    """Return (commission_usd_per_lot_per_side, source, status)."""
+) -> tuple[float | None, str | None, str, str | None, int | None]:
+    """Return (usd_per_charge, source, status, basis, round_trip_multiplier)."""
     commission_usd = manifest.get("commission_usd_per_lot_per_side")
     source = manifest.get("commission_source")
     if commission_usd is None or source is None:
-        return None, None, "unknown"
+        return None, None, "unknown", manifest.get("commission_basis"), None
     if source not in ("deals", "override"):
         raise CostReportError(f"{broker_dir}: unsupported commission_source {source!r}")
     commission_usd = float(commission_usd)
     if not math.isfinite(commission_usd) or commission_usd < 0.0:
         raise CostReportError(f"{broker_dir}: invalid commission {commission_usd!r}")
-    if manifest.get("commission_basis") != "per_side":
-        raise CostReportError(f"{broker_dir}: commission_basis must be per_side")
-    if manifest.get("commission_round_trip_multiplier") != 2:
-        raise CostReportError(f"{broker_dir}: commission_round_trip_multiplier must be 2")
     if source == "deals":
         samples = manifest.get("commission_samples")
         if not isinstance(samples, int) or samples <= 0:
@@ -333,14 +485,25 @@ def _resolve_commission(
         raise CostReportError(
             f"{broker_dir}: unsupported commission currency {currency!r}; only USD actionable"
         )
+    basis = manifest.get("commission_basis")
+    multiplier = manifest.get("commission_round_trip_multiplier")
+    if basis == "per_side" and multiplier == 2:
+        valid_multiplier = 2
+    elif basis == "round_trip" and multiplier == 1:
+        valid_multiplier = 1
+    else:
+        return commission_usd, source, "ambiguous", basis, None
     status = "verified_zero" if commission_usd == 0.0 else (
         "measured" if source == "deals" else "override"
     )
-    return commission_usd, source, status
+    return commission_usd, source, status, basis, valid_multiplier
 
 
 def compute_broker_costs(
-    broker_dir: Path, *, generated_at: str | None = None
+    broker_dir: Path,
+    *,
+    generated_at: str | None = None,
+    clock_rules_path: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return (json_payload, extra_summary_data) for one broker export dir."""
     manifest, rows, hist_rows = _verify_manifest_export(broker_dir)
@@ -349,14 +512,24 @@ def compute_broker_costs(
     for row in rows:
         by_symbol[row["symbol"]].append(row)
     hist_by_symbol: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for row in hist_rows or []:
+    for row in hist_rows:
         hist_by_symbol[row["symbol"]].append(row)
 
     mean_bids = _mean_bid_by_symbol(rows)
-    commission_usd, commission_source, commission_status = _resolve_commission(
-        manifest, broker_dir
+    commission_usd, commission_source, commission_status, commission_basis, multiplier = (
+        _resolve_commission(manifest, broker_dir)
     )
-    actionable = commission_usd is not None
+    clock = _load_clock_rule_status(broker, clock_rules_path)
+    commission_actionable = commission_usd is not None and multiplier is not None
+    clock_verified = clock["status"] == "verified"
+    actionable = commission_actionable and clock_verified
+    diagnostic_reason: str | None = None
+    if not commission_actionable:
+        diagnostic_reason = (
+            "commission_unknown" if commission_status == "unknown" else "commission_basis_ambiguous"
+        )
+    elif not clock_verified:
+        diagnostic_reason = f"clock_{clock['status']}"
 
     payload: dict[str, Any] = {}
     spread_only: dict[str, float] = {}
@@ -372,33 +545,28 @@ def compute_broker_costs(
         hist_window = [
             h for h in hist_by_symbol.get(symbol, []) if h["utc_hour"] in ENTRY_HOURS_UTC
         ]
-        if hist_window:
-            spread_pips = pooled_histogram_median(
-                [(h["spread_bin_pips"], h["count"]) for h in hist_window]
-            )
-            spread_method = "pooled_histogram_median"
-        else:
-            spread_pips = weighted_median(
-                [(r["median_spread_pips"], r["tick_count"]) for r in window_rows]
-            )
-            spread_method = "weighted_hourly_median"
+        if not hist_window:
+            raise CostReportError(f"{broker_dir}: missing SM-window histogram for {symbol}")
+        spread_pips = pooled_histogram_median(
+            [(h["spread_bin_pips"], h["count"]) for h in hist_window]
+        )
         first = sym_rows[0]
         commission_pips: float | None = None
         pip_value: float | None = None
         round_turn: float | None = None
         if actionable:
-            assert commission_usd is not None
+            assert commission_usd is not None and multiplier is not None
             pip_value = pip_value_usd_per_lot(
                 symbol, first["digits"], first["point"], first["contract_size"], mean_bids
             )
             commission_pips = commission_usd / pip_value
-            round_turn = spread_pips + 2.0 * commission_pips
+            round_turn = spread_pips + multiplier * commission_pips
             payload[symbol] = round(round_turn, 2)
         else:
             spread_only[symbol] = round(spread_pips, 2)
         details[symbol] = {
             "spread_pips": round(spread_pips, 4),
-            "spread_method": spread_method,
+            "spread_method": "pooled_histogram_median",
             "commission_pips_per_side": (
                 None if commission_pips is None else round(commission_pips, 4)
             ),
@@ -416,12 +584,19 @@ def compute_broker_costs(
         "generated_utc": generated_at or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "actionable": actionable,
         "diagnostic_only": not actionable,
+        "diagnostic_reason": diagnostic_reason,
         "window": ENTRY_WINDOW_LABEL,
-        "spread_stat": "pooled histogram median" if hist_rows is not None else "weighted hourly median",
+        "spread_stat": "pooled histogram median",
         "n_ticks": sum(r["tick_count"] for r in rows if r["utc_hour"] in ENTRY_HOURS_UTC),
+        "clock_rule": EXPECTED_CLOCK_RULE,
+        "clock_rule_status": clock["status"],
+        "clock_rule_version": clock["version"],
+        "clock_rule_evidence": clock["evidence"],
         "commission_usd_per_lot_per_side": commission_usd,
         "commission_source": commission_source,
         "commission_status": commission_status,
+        "commission_basis": commission_basis,
+        "commission_round_trip_multiplier": multiplier,
         "commission_samples": manifest.get("commission_samples"),
         "account_server": manifest.get("account_server"),
         "run_id": manifest.get("run_id"),
@@ -439,6 +614,7 @@ def compute_broker_costs(
         "details": details,
         "manifest": manifest,
         "actionable": actionable,
+        "diagnostic_reason": diagnostic_reason,
     }
     return payload, extra
 
@@ -448,7 +624,11 @@ def _fmt(value: float | None, digits: int = 3) -> str:
 
 
 def write_reports(
-    exports_dir: Path, out_dir: Path, *, generated_at: str | None = None
+    exports_dir: Path,
+    out_dir: Path,
+    *,
+    generated_at: str | None = None,
+    clock_rules_path: Path | None = None,
 ) -> list[Path]:
     if not exports_dir.is_dir():
         raise CostReportError(f"exports dir not found: {exports_dir}")
@@ -459,55 +639,81 @@ def write_reports(
     )
     if not broker_dirs:
         raise CostReportError(f"no broker exports under {exports_dir}")
+    if out_dir.exists() and not out_dir.is_dir():
+        raise CostReportError(f"output path exists and is not a directory: {out_dir}")
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    written: list[Path] = []
-    summary_lines = [
-        "# Broker all-in cost report",
-        "",
-        f"- Generated: {generated_at or datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')}",
-        f"- Entry windows: {ENTRY_WINDOW_LABEL}",
-        "- Actionable round-turn pips = spread pips + 2 x measured commission per side",
-        "",
-    ]
-
-    for broker_dir in broker_dirs:
-        payload, extra = compute_broker_costs(broker_dir, generated_at=generated_at)
-        meta = payload["_meta"]
-        broker = meta["broker"]
-        actionable = bool(meta.get("actionable"))
-        json_path = out_dir / (f"{broker}.json" if actionable else f"{broker}.diagnostic.json")
-        json_path.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
-        written.append(json_path)
-        summary_lines += [
-            f"## {broker}",
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.staging-", dir=out_dir.parent))
+    written_names: list[str] = []
+    try:
+        summary_lines = [
+            "# Broker all-in cost report",
             "",
-            f"- Status: {'ACTIONABLE' if actionable else 'DIAGNOSTIC ONLY (commission unknown)'}",
-            f"- Account server: `{meta.get('account_server')}`",
-            f"- Commission: {_fmt(meta.get('commission_usd_per_lot_per_side'), 4)} USD/lot/side "
-            f"(status: {meta.get('commission_status')}, samples: {meta.get('commission_samples')})",
-            f"- Spread stat: {meta.get('spread_stat')}",
-            f"- Window ticks: {meta.get('n_ticks')}",
+            f"- Generated: {generated_at or datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')}",
+            f"- Entry windows: {ENTRY_WINDOW_LABEL}",
+            "- Actionable round-turn pips = pooled spread pips + commission basis multiplier x measured commission",
             "",
-            "| Pair | Spread pips | Commission pp/side | Round-turn pips | Window ticks | Method |",
-            "|------|-------------:|-------------------:|----------------:|-------------:|--------|",
         ]
-        for symbol in sorted(extra["details"]):
-            detail = extra["details"][symbol]
-            if "skipped" in detail:
-                continue
-            summary_lines.append(
-                f"| {symbol} | {_fmt(detail.get('spread_pips'), 3)} | "
-                f"{_fmt(detail.get('commission_pips_per_side'), 3)} | "
-                f"{_fmt(detail.get('round_turn_pips'), 2)} | {detail.get('window_ticks')} | "
-                f"{detail.get('spread_method')} |"
+        for broker_dir in broker_dirs:
+            payload, extra = compute_broker_costs(
+                broker_dir, generated_at=generated_at, clock_rules_path=clock_rules_path
             )
-        summary_lines.append("")
+            meta = payload["_meta"]
+            broker = meta["broker"]
+            actionable = bool(meta.get("actionable"))
+            filename = f"{broker}.json" if actionable else f"{broker}.diagnostic.json"
+            (staging / filename).write_text(
+                json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8"
+            )
+            written_names.append(filename)
+            reason = meta.get("diagnostic_reason")
+            summary_lines += [
+                f"## {broker}",
+                "",
+                f"- Status: {'ACTIONABLE' if actionable else 'DIAGNOSTIC ONLY'}"
+                + (f" ({reason})" if reason else ""),
+                f"- Account server: `{meta.get('account_server')}`",
+                f"- Clock rule: {meta.get('clock_rule')} ({meta.get('clock_rule_status')})",
+                f"- Commission: {_fmt(meta.get('commission_usd_per_lot_per_side'), 4)} USD/lot "
+                f"(status: {meta.get('commission_status')}, basis: {meta.get('commission_basis')}, "
+                f"multiplier: {meta.get('commission_round_trip_multiplier')}, "
+                f"samples: {meta.get('commission_samples')})",
+                f"- Spread stat: {meta.get('spread_stat')}",
+                f"- Window ticks: {meta.get('n_ticks')}",
+                "",
+                "| Pair | Spread pips | Commission pp/side | Round-turn pips | Window ticks | Method |",
+                "|------|-------------:|-------------------:|----------------:|-------------:|--------|",
+            ]
+            for symbol in sorted(extra["details"]):
+                detail = extra["details"][symbol]
+                if "skipped" in detail:
+                    continue
+                summary_lines.append(
+                    f"| {symbol} | {_fmt(detail.get('spread_pips'), 3)} | "
+                    f"{_fmt(detail.get('commission_pips_per_side'), 3)} | "
+                    f"{_fmt(detail.get('round_turn_pips'), 2)} | {detail.get('window_ticks')} | "
+                    f"{detail.get('spread_method')} |"
+                )
+            summary_lines.append("")
+        (staging / "summary.md").write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
+        written_names.append("summary.md")
 
-    summary_path = out_dir / "summary.md"
-    summary_path.write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
-    written.append(summary_path)
-    return written
+        backup: Path | None = None
+        if out_dir.exists():
+            backup = out_dir.parent / f".{out_dir.name}.backup-{uuid.uuid4().hex}"
+            out_dir.rename(backup)
+        try:
+            staging.rename(out_dir)
+        except Exception:
+            if backup is not None and backup.exists() and not out_dir.exists():
+                backup.rename(out_dir)
+            raise
+        if backup is not None:
+            shutil.rmtree(backup, ignore_errors=True)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return [out_dir / name for name in written_names]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -516,11 +722,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--date", default=None, help="Output date folder YYYY-MM-DD (UTC today default)")
     parser.add_argument("--generated-at", default=None, help="Override generated UTC timestamp")
+    parser.add_argument("--clock-rules", type=Path, default=None, help="Path to broker_install_dirs.json")
     args = parser.parse_args(argv)
     date_tag = args.date or datetime.now(UTC).strftime("%Y-%m-%d")
     out_dir = args.out_dir or (DEFAULT_OUT_ROOT / date_tag)
     try:
-        written = write_reports(args.exports_dir, out_dir, generated_at=args.generated_at)
+        written = write_reports(
+            args.exports_dir,
+            out_dir,
+            generated_at=args.generated_at,
+            clock_rules_path=args.clock_rules,
+        )
     except (OSError, json.JSONDecodeError, CostReportError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
