@@ -2,16 +2,161 @@ import { parseOpenPositions, parsePendingOrders } from "@/lib/bridge-orders";
 import type { BridgeOpenPosition, BridgePendingOrder } from "@/lib/bridge-orders";
 import { COPY_FANOUT_SKIP, liveCopySlTpError, liveUs30SlError } from "@/lib/copy-fanout";
 import { liveCloseAlreadyFlat, type FollowSession } from "@/lib/copy-engine";
+import {
+  FORTRADERS_EXPECTED_LOGIN,
+  FORTRADERS_EXPECTED_SERVER,
+} from "@/lib/fortraders/types";
+import {
+  FUNDEDNEXT_EXPECTED_LOGIN,
+  FUNDEDNEXT_EXPECTED_SERVER,
+} from "@/lib/fundednext/types";
+import {
+  FUNDINGPIPS_EXPECTED_LOGIN,
+  FUNDINGPIPS_EXPECTED_SERVER,
+} from "@/lib/fundingpips/types";
 import { followLevelValue, followObligationKey } from "@/lib/ftmo/follow-reconciliation";
 import type { FollowObligation, FollowObligationBook } from "@/lib/ftmo/follow-reconciliation";
 import type { FtmoFollowPlan } from "@/lib/ftmo/follow-poll";
 import { uid } from "@/lib/ids";
 import type { LiveBroker, LiveOrderResult, LiveOrderType } from "@/lib/live-order/types";
+import {
+  NEOMAA_EXPECTED_LOGIN,
+  NEOMAA_EXPECTED_SERVER,
+} from "@/lib/neomaa/types";
 import type { BlotterEvent, DeskState, Position, Side } from "@/lib/types";
+import { WSF_EXPECTED_LOGIN, WSF_SERVER_NEEDLE } from "@/lib/wsf/constants";
 
 export interface DestinationBrokerSnapshot {
   positions: BridgeOpenPosition[];
   pendings: BridgePendingOrder[];
+}
+
+export type DestinationSnapshotValidation =
+  | { ok: true; snapshot: DestinationBrokerSnapshot }
+  | { ok: false; reason: string };
+
+const DESTINATION_SNAPSHOT_MAX_AGE_MS = 30_000;
+
+interface DestinationIdentity {
+  login: string;
+  server: string | null;
+  serverNeedle: string;
+}
+
+const DESTINATION_IDENTITY: Partial<Record<LiveBroker, DestinationIdentity>> = {
+  wsf: { login: WSF_EXPECTED_LOGIN, server: null, serverNeedle: WSF_SERVER_NEEDLE },
+  fundednext: {
+    login: FUNDEDNEXT_EXPECTED_LOGIN,
+    server: FUNDEDNEXT_EXPECTED_SERVER,
+    serverNeedle: FUNDEDNEXT_EXPECTED_SERVER,
+  },
+  fundingpips: {
+    login: FUNDINGPIPS_EXPECTED_LOGIN,
+    server: FUNDINGPIPS_EXPECTED_SERVER,
+    serverNeedle: FUNDINGPIPS_EXPECTED_SERVER,
+  },
+  neomaa: {
+    login: NEOMAA_EXPECTED_LOGIN,
+    server: NEOMAA_EXPECTED_SERVER,
+    serverNeedle: NEOMAA_EXPECTED_SERVER,
+  },
+  fortraders: {
+    login: FORTRADERS_EXPECTED_LOGIN,
+    server: FORTRADERS_EXPECTED_SERVER,
+    serverNeedle: FORTRADERS_EXPECTED_SERVER,
+  },
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function finiteOrNull(value: unknown): boolean {
+  return value == null || (typeof value === "number" && Number.isFinite(value));
+}
+
+function validDestinationPosition(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const ticket = value.ticket;
+  if (typeof ticket !== "number" || !Number.isInteger(ticket) || ticket <= 0) return false;
+  return finiteOrNull(value.sl ?? value.stop_loss) && finiteOrNull(value.tp ?? value.take_profit);
+}
+
+function validDestinationPending(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const ticket = value.ticket;
+  if (typeof ticket !== "number" || !Number.isInteger(ticket) || ticket <= 0) return false;
+  return finiteOrNull(value.sl ?? value.stop_loss) && finiteOrNull(value.tp ?? value.take_profit);
+}
+
+function validDestinationTicketSet(rows: unknown[]): boolean {
+  const tickets = new Set<number>();
+  for (const row of rows) {
+    if (!isRecord(row) || typeof row.ticket !== "number") return false;
+    if (tickets.has(row.ticket)) return false;
+    tickets.add(row.ticket);
+  }
+  return true;
+}
+
+/**
+ * Strict destination probe validation. A disconnected, stale, wrong-account or
+ * structurally incomplete snapshot can never confirm a destination action.
+ */
+export function validateDestinationBrokerSnapshot(
+  broker: LiveBroker,
+  report: unknown,
+  options: { nowMs?: number; maxAgeMs?: number } = {}
+): DestinationSnapshotValidation {
+  if (broker === "ftmo" || broker === "alphacapital") {
+    return { ok: false, reason: "unsupported_broker" };
+  }
+  const identity = DESTINATION_IDENTITY[broker];
+  if (!identity) return { ok: false, reason: "unknown_broker" };
+  if (!isRecord(report)) return { ok: false, reason: "report_not_object" };
+  if (report.connectionStatus !== "connected") return { ok: false, reason: "not_connected" };
+  const login = report.login == null ? "" : String(report.login);
+  if (login !== identity.login) return { ok: false, reason: "wrong_login" };
+  const server = typeof report.server === "string" ? report.server : "";
+  const serverOk = identity.server
+    ? server === identity.server
+    : server.toLowerCase().includes(identity.serverNeedle.toLowerCase());
+  if (!serverOk) return { ok: false, reason: "wrong_server" };
+  if (typeof report.fetchedAt !== "string") return { ok: false, reason: "missing_fetched_at" };
+  const fetchedMs = Date.parse(report.fetchedAt);
+  if (!Number.isFinite(fetchedMs)) return { ok: false, reason: "invalid_fetched_at" };
+  const nowMs = options.nowMs ?? Date.now();
+  const maxAgeMs = options.maxAgeMs ?? DESTINATION_SNAPSHOT_MAX_AGE_MS;
+  if (nowMs - fetchedMs > maxAgeMs || fetchedMs - nowMs > maxAgeMs) {
+    return { ok: false, reason: "stale_snapshot" };
+  }
+  if (!Array.isArray(report.openPositions)) {
+    return { ok: false, reason: "missing_open_positions" };
+  }
+  if (!Array.isArray(report.pendingOrders)) {
+    return { ok: false, reason: "missing_pending_orders" };
+  }
+  if (
+    !validDestinationTicketSet(report.openPositions) ||
+    !report.openPositions.every(validDestinationPosition)
+  ) {
+    return { ok: false, reason: "invalid_open_positions" };
+  }
+  if (
+    !validDestinationTicketSet(report.pendingOrders) ||
+    !report.pendingOrders.every(validDestinationPending)
+  ) {
+    return { ok: false, reason: "invalid_pending_orders" };
+  }
+  const positions = parseOpenPositions({ positions: report.openPositions });
+  const pendings = parsePendingOrders({ orders: report.pendingOrders });
+  if (positions.length !== report.openPositions.length) {
+    return { ok: false, reason: "invalid_open_positions" };
+  }
+  if (pendings.length !== report.pendingOrders.length) {
+    return { ok: false, reason: "invalid_pending_orders" };
+  }
+  return { ok: true, snapshot: { positions, pendings } };
 }
 
 export interface FollowOrderRequest {
@@ -73,8 +218,8 @@ export interface FollowExecutionPort {
     action: "open" | "close" | "cancel" | "modify",
     input: FollowOrderRequest
   ) => Promise<LiveOrderResult>;
-  /** Destination broker snapshot used to reconcile timed-out requests. */
-  probeBroker?: (broker: LiveBroker) => Promise<DestinationBrokerSnapshot | null>;
+  /** Destination broker probe report; validated before any reconciliation. */
+  probeBroker?: (broker: LiveBroker) => Promise<unknown>;
   placeFollowMaster: (input: FollowMasterPlaceInput) => void;
   applyFollowTicketFill: (input: FollowFillApplyInput) => void;
   applyFollowLevels: (groupId: string, sl: number | null, tp: number | null) => void;
@@ -118,17 +263,20 @@ export type FollowReconcileOutcome =
  */
 export async function reconcileFollowObligation(
   obligation: FollowObligation,
-  probeBroker?: (broker: LiveBroker) => Promise<DestinationBrokerSnapshot | null>
+  probeBroker?: (broker: LiveBroker) => Promise<unknown>,
+  options: { nowMs?: number; maxAgeMs?: number } = {}
 ): Promise<FollowReconcileOutcome> {
   if (!probeBroker) return { status: "unavailable" };
   if (obligation.ticket == null) return { status: "unavailable" };
-  let snapshot: DestinationBrokerSnapshot | null;
+  let raw: unknown;
   try {
-    snapshot = await probeBroker(obligation.broker);
+    raw = await probeBroker(obligation.broker);
   } catch {
     return { status: "unavailable" };
   }
-  if (!snapshot) return { status: "unavailable" };
+  const validated = validateDestinationBrokerSnapshot(obligation.broker, raw, options);
+  if (!validated.ok) return { status: "unavailable" };
+  const snapshot = validated.snapshot;
   if (obligation.kind === "modify") {
     const live = snapshot.positions.find((row) => row.ticket === obligation.ticket);
     if (!live) return { status: "position_gone" };
@@ -156,35 +304,12 @@ export async function reconcileFollowObligation(
 }
 
 /** Browser-side destination probe used by production timeout reconciliation. */
-export async function probeDestinationBroker(
-  broker: LiveBroker
-): Promise<DestinationBrokerSnapshot | null> {
+export async function probeDestinationBroker(broker: LiveBroker): Promise<unknown> {
   if (broker === "ftmo" || broker === "alphacapital") return null;
   try {
     const response = await fetch(`/api/${broker}/probe`, { cache: "no-store" });
     if (!response.ok) return null;
-    const raw = (await response.json()) as {
-      openPositions?: unknown;
-      pendingOrders?: unknown;
-      positions?: unknown;
-      orders?: unknown;
-    };
-    return {
-      positions: parseOpenPositions({
-        positions: Array.isArray(raw.openPositions)
-          ? raw.openPositions
-          : Array.isArray(raw.positions)
-            ? raw.positions
-            : [],
-      }),
-      pendings: parsePendingOrders({
-        orders: Array.isArray(raw.pendingOrders)
-          ? raw.pendingOrders
-          : Array.isArray(raw.orders)
-            ? raw.orders
-            : [],
-      }),
-    };
+    return await response.json();
   } catch {
     return null;
   }
@@ -209,26 +334,29 @@ async function modifyFollowGroup(
   port: FollowExecutionPort,
   book: FollowObligationBook
 ): Promise<void> {
-  const desiredSl = followLevelValue(sl);
-  const desiredTp = followLevelValue(tp);
+  const latestSl = followLevelValue(sl);
+  const latestTp = followLevelValue(tp);
   const legs = targetSlaveLegs(port.getDesk().positions, groupId).filter(
     (row) => !row.livePending && row.liveBroker
   );
   for (const row of legs) {
     if (!row.liveBroker) continue;
     const key = followObligationKey("modify", row.id);
-    const confirmedSl = followLevelValue(row.sl);
-    const confirmedTp = followLevelValue(row.tp);
-    if (confirmedSl === desiredSl && confirmedTp === desiredTp) {
-      book.resolve(key);
-      continue;
-    }
+    let confirmedSl = followLevelValue(row.sl);
+    let confirmedTp = followLevelValue(row.tp);
     const existing = book.get(key);
+
     if (existing?.status === "timeout") {
-      const reconciled = await reconcileFollowObligation(existing, port.probeBroker);
+      const reconciled = await reconcileFollowObligation(existing, port.probeBroker, {
+        nowMs: port.now?.(),
+      });
       if (reconciled.status === "unavailable") {
         book.upsert({
           ...existing,
+          desiredSl: latestSl,
+          desiredTp: latestTp,
+          confirmedSl,
+          confirmedTp,
           updatedAt: port.now?.() ?? Date.now(),
           reason: `${existing.broker} modify timed out — destination confirmation pending`,
         });
@@ -237,18 +365,44 @@ async function modifyFollowGroup(
         );
         continue;
       }
-      if (!isStillArmed()) return;
-      if (reconciled.status === "confirmed") {
-        book.resolve(key);
-        port.applyPositionModify(row.id, desiredSl, desiredTp);
-        continue;
-      }
       if (reconciled.status === "position_gone") {
         book.resolve(key);
         continue;
       }
-      // still_needed: probe shows the destination differs from desired → retry below.
+      // The probe observed the destination's actual protection. Display that
+      // observed state, then compare it with the latest master target.
+      confirmedSl = reconciled.confirmedSl;
+      confirmedTp = reconciled.confirmedTp;
+      if (
+        confirmedSl !== followLevelValue(row.sl) ||
+        confirmedTp !== followLevelValue(row.tp)
+      ) {
+        port.applyPositionModify(row.id, confirmedSl, confirmedTp);
+      }
+      if (confirmedSl === latestSl && confirmedTp === latestTp) {
+        book.resolve(key);
+        continue;
+      }
+      // The previous request may be confirmed, but the master target moved.
+      // Keep the obligation outstanding for the latest target.
+      if (!isStillArmed()) {
+        book.upsert({
+          ...existing,
+          desiredSl: latestSl,
+          desiredTp: latestTp,
+          confirmedSl,
+          confirmedTp,
+          status: "queued",
+          reason: "destination confirmed the previous target; latest protection outstanding",
+          updatedAt: port.now?.() ?? Date.now(),
+        });
+        return;
+      }
+    } else if (confirmedSl === latestSl && confirmedTp === latestTp) {
+      book.resolve(key);
+      continue;
     }
+
     if (!isStillArmed()) return;
     const now = port.now?.() ?? Date.now();
     const base = {
@@ -264,8 +418,8 @@ async function modifyFollowGroup(
       side: row.side,
       lots: row.lots,
       livePending: false,
-      desiredSl,
-      desiredTp,
+      desiredSl: latestSl,
+      desiredTp: latestTp,
       confirmedSl,
       confirmedTp,
       attempts: (existing?.attempts ?? 0) + 1,
@@ -340,7 +494,9 @@ async function closeFollowGroup(
     const key = followObligationKey(kind, row.id);
     const existing = book.get(key);
     if (existing?.status === "timeout") {
-      const reconciled = await reconcileFollowObligation(existing, port.probeBroker);
+      const reconciled = await reconcileFollowObligation(existing, port.probeBroker, {
+        nowMs: port.now?.(),
+      });
       if (reconciled.status === "unavailable") {
         book.upsert({
           ...existing,

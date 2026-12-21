@@ -14,7 +14,6 @@ import {
 } from "../apps/seven-desk/src/lib/ftmo/follow-poll.ts";
 import {
   executeFtmoFollowPlan,
-  type DestinationBrokerSnapshot,
   type FollowExecutionPort,
   type FollowOrderRequest,
 } from "../apps/seven-desk/src/lib/ftmo/follow-execute.ts";
@@ -505,7 +504,7 @@ interface FollowHarnessOptions {
     action: "open" | "close" | "cancel" | "modify",
     input: FollowOrderRequest
   ) => Promise<LiveOrderResult>;
-  probeBroker?: (broker: LiveBroker) => Promise<DestinationBrokerSnapshot | null>;
+  probeBroker?: (broker: LiveBroker) => Promise<unknown>;
   armed?: boolean;
   generation?: number;
 }
@@ -531,6 +530,7 @@ function makeFollowHarness(options: FollowHarnessOptions) {
           return options.probeBroker!(broker);
         }
       : undefined,
+    now: () => NOW,
     placeFollowMaster: () => {},
     applyFollowTicketFill: () => {},
     applyFollowLevels: (groupId, sl, tp) => {
@@ -621,6 +621,25 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+const WSF_LOGIN = "149736";
+const WSF_SERVER = "WSFmarkets-Server";
+
+function destinationReport(
+  positions: Array<Record<string, unknown>>,
+  pendings: Array<Record<string, unknown>> = [],
+  overrides: Record<string, unknown> = {}
+) {
+  return {
+    connectionStatus: "connected",
+    login: WSF_LOGIN,
+    server: WSF_SERVER,
+    fetchedAt: new Date(NOW - 1_000).toISOString(),
+    openPositions: positions,
+    pendingOrders: pendings,
+    ...overrides,
+  };
+}
+
 // R01/R04/R08: rejected SL modify stays unresolved, preserves the successful
 // destination, and is retried on an identical master snapshot.
 {
@@ -683,7 +702,7 @@ function deferred<T>() {
 // R03: timeout requires destination reconciliation before retry.
 {
   let firstTimedOut = false;
-  const probeSnapshots: Array<DestinationBrokerSnapshot | null> = [];
+  const probeSnapshots: Array<unknown> = [];
   let probeIndex = 0;
   const h = makeFollowHarness({
     initialDesk: deskWithLegs([
@@ -709,14 +728,11 @@ function deferred<T>() {
   assert.equal(h.session.obligations.get("modify:leg_wsf")?.status, "timeout", "R03 timeout retained");
 
   // Probe shows old levels → destination still needs modify → safe to retry.
-  probeSnapshots.push({
-    positions: parseOpenPositions({
-      positions: [
-        { ticket: 742, symbol: "EURUSD", side: "buy", volume: 0.01, open_price: 1.08, stop_loss: 1.0, take_profit: 3.0, profit: 0, magic: 0, status: "open" },
-      ],
-    }),
-    pendings: [],
-  });
+  probeSnapshots.push(
+    destinationReport([
+      { ticket: 742, symbol: "EURUSD", side: "buy", volume: 0.01, open_price: 1.08, stop_loss: 1.0, take_profit: 3.0, profit: 0, magic: 0, status: "open" },
+    ])
+  );
   await h.run(reportWithLevels(1.1, 3.0));
   assert.equal(h.probeCalls.length, 2, "R03 reconciled before retry");
   assert.equal(h.calls.length, 2, "R03 retried after reconciliation");
@@ -736,14 +752,10 @@ function deferred<T>() {
       }
       return okResult();
     },
-    probeBroker: async () => ({
-      positions: parseOpenPositions({
-        positions: [
-          { ticket: 742, symbol: "EURUSD", side: "buy", volume: 0.01, open_price: 1.08, stop_loss: 1.1, take_profit: 3.0, profit: 0, magic: 0, status: "open" },
-        ],
-      }),
-      pendings: [],
-    }),
+    probeBroker: async () =>
+      destinationReport([
+        { ticket: 742, symbol: "EURUSD", side: "buy", volume: 0.01, open_price: 1.08, stop_loss: 1.1, take_profit: 3.0, profit: 0, magic: 0, status: "open" },
+      ]),
   });
   await h2.run(reportWithLevels(1.1, 3.0));
   assert.equal(h2.calls.length, 1, "R03 timeout dispatched once");
@@ -882,16 +894,11 @@ for (const [label, rearm] of [
     probeBroker: async () => {
       if (probeMode === "none") return null;
       if (probeMode === "present") {
-        return {
-          positions: parseOpenPositions({
-            positions: [
-              { ticket: 742, symbol: "EURUSD", side: "buy", volume: 0.01, open_price: 1.08, stop_loss: 1.0, take_profit: 3.0, profit: 0, magic: 0, status: "open" },
-            ],
-          }),
-          pendings: [],
-        };
+        return destinationReport([
+          { ticket: 742, symbol: "EURUSD", side: "buy", volume: 0.01, open_price: 1.08, stop_loss: 1.0, take_profit: 3.0, profit: 0, magic: 0, status: "open" },
+        ]);
       }
-      return { positions: [], pendings: [] };
+      return destinationReport([]);
     },
   });
   const emptyReport = reportWithLevels(1.0, 3.0, true);
@@ -910,6 +917,138 @@ for (const [label, rearm] of [
   assert.equal(h.calls.length, 2, "R03b confirmed-absent timeout is not resent");
   assert.ok(!h.desk.positions.some((r) => r.id === "leg_wsf"), "R03b confirmed flat drops row");
   assert.equal(h.session.obligations.all().length, 0, "R03b close timeout resolved");
+}
+
+// R11/R12/R13: disconnected, incomplete, stale or wrong-account destination
+// snapshots can never confirm execution or clear an obligation.
+{
+  let probe: unknown = null;
+  let firstAttempt = true;
+  const h = makeFollowHarness({
+    initialDesk: deskWithLegs([
+      slaveLeg("leg_wsf", "wsf", ACCOUNT_IDS.wsf, "grp_follow_42", 742, 1.0, 3.0),
+    ]),
+    postOrder: async () => {
+      if (firstAttempt) {
+        firstAttempt = false;
+        return failResult("timeout", "deadline");
+      }
+      return okResult();
+    },
+    probeBroker: async () => probe,
+  });
+  await h.run(reportWithLevels(1.1, 3.0));
+  assert.equal(h.calls.length, 1, "R11 first timeout dispatched");
+  const invalidProbes: Array<[string, unknown]> = [
+    ["R11 disconnected", { connectionStatus: "disconnected" }],
+    [
+      "R12 missing arrays",
+      destinationReport([], [], { openPositions: undefined, pendingOrders: undefined }),
+    ],
+    [
+      "R13 stale",
+      destinationReport([], [], { fetchedAt: new Date(NOW - 120_000).toISOString() }),
+    ],
+    ["R13 wrong account", destinationReport([], [], { login: "0000000" })],
+  ];
+  for (const [label, value] of invalidProbes) {
+    probe = value;
+    await h.run(reportWithLevels(1.1, 3.0));
+    assert.equal(h.calls.length, 1, `${label} cannot confirm`);
+    assert.equal(
+      h.session.obligations.get("modify:leg_wsf")?.status,
+      "timeout",
+      `${label} preserves outstanding obligation`
+    );
+    assert.equal(row(h.desk, "leg_wsf").sl, 1.0, `${label} displayed protection unchanged`);
+  }
+
+  probe = destinationReport([
+    { ticket: 742, symbol: "EURUSD", side: "buy", volume: 0.01, open_price: 1.08, stop_loss: 1.0, take_profit: 3.0, profit: 0, magic: 0, status: "open" },
+  ]);
+  await h.run(reportWithLevels(1.1, 3.0));
+  assert.equal(h.calls.length, 2, "valid snapshot permits retry");
+  assert.equal(row(h.desk, "leg_wsf").sl, 1.1, "valid retry confirms");
+  assert.equal(h.session.obligations.all().length, 0, "valid snapshot resolves obligation");
+}
+
+// R14/R15/R16: a changed target during timeout stays outstanding until the
+// destination confirms the latest value; displayed protection tracks the
+// broker-observed value, never an unconfirmed target.
+for (const [label, firstTarget, latestTarget] of [
+  ["R14", 1.1, 1.2],
+  ["R15", 3.5, 3.6],
+] as const) {
+  const isSl = label === "R14";
+  const initial = isSl ? [1.0, 3.0] as const : [1.0, 3.0] as const;
+  const firstLevels = isSl ? [firstTarget, 3.0] as const : [1.0, firstTarget] as const;
+  const latestLevels = isSl ? [latestTarget, 3.0] as const : [1.0, latestTarget] as const;
+  let observed = firstTarget;
+  let attempt = 0;
+  const h = makeFollowHarness({
+    initialDesk: deskWithLegs([
+      slaveLeg("leg_wsf", "wsf", ACCOUNT_IDS.wsf, "grp_follow_42", 742, initial[0], initial[1]),
+    ]),
+    postOrder: async () => {
+      attempt += 1;
+      return failResult("timeout", `${label} timeout ${attempt}`);
+    },
+    probeBroker: async () =>
+      destinationReport([
+        {
+          ticket: 742,
+          symbol: "EURUSD",
+          side: "buy",
+          volume: 0.01,
+          open_price: 1.08,
+          stop_loss: isSl ? observed : 1.0,
+          take_profit: isSl ? 3.0 : observed,
+          profit: 0,
+          magic: 0,
+          status: "open",
+        },
+      ]),
+  });
+  await h.run(reportWithLevels(firstLevels[0], firstLevels[1]));
+  assert.equal(h.calls.length, 1, `${label} first request timed out`);
+  assert.equal(
+    h.session.obligations.get("modify:leg_wsf")?.status,
+    "timeout",
+    `${label} timeout outstanding`
+  );
+
+  // Master target moves while the first request is unresolved. The probe
+  // confirms the old target only, so the latest target must remain outstanding.
+  await h.run(reportWithLevels(latestLevels[0], latestLevels[1]));
+  assert.equal(h.calls.length, 2, `${label} latest target dispatched after reconciliation`);
+  const outstanding = h.session.obligations.get("modify:leg_wsf");
+  assert.equal(outstanding?.status, "timeout", `${label} latest target still outstanding`);
+  assert.equal(
+    isSl ? outstanding?.desiredSl : outstanding?.desiredTp,
+    latestTarget,
+    `${label} obligation stores latest target`
+  );
+  assert.equal(
+    isSl ? outstanding?.confirmedSl : outstanding?.confirmedTp,
+    firstTarget,
+    `${label} obligation stores observed broker value`
+  );
+  assert.equal(
+    isSl ? row(h.desk, "leg_wsf").sl : row(h.desk, "leg_wsf").tp,
+    firstTarget,
+    `${label} displayed protection matches broker-observed value`
+  );
+
+  // Destination confirms the latest target: resolve without another dispatch.
+  observed = latestTarget;
+  await h.run(reportWithLevels(latestLevels[0], latestLevels[1]));
+  assert.equal(h.calls.length, 2, `${label} confirmed latest target is not resent`);
+  assert.equal(
+    isSl ? row(h.desk, "leg_wsf").sl : row(h.desk, "leg_wsf").tp,
+    latestTarget,
+    `${label} displayed protection matches confirmed latest value`
+  );
+  assert.equal(h.session.obligations.all().length, 0, `${label} obligation resolved`);
 }
 
 // Rearm reconstruction stages modify obligations for lagging destination legs
