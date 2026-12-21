@@ -106,7 +106,7 @@ function validDestinationTicketSet(rows: unknown[]): boolean {
 export function validateDestinationBrokerSnapshot(
   broker: LiveBroker,
   report: unknown,
-  options: { nowMs?: number; maxAgeMs?: number } = {}
+  options: { nowMs?: number; maxAgeMs?: number; notBeforeMs?: number } = {}
 ): DestinationSnapshotValidation {
   if (broker === "ftmo" || broker === "alphacapital") {
     return { ok: false, reason: "unsupported_broker" };
@@ -129,6 +129,9 @@ export function validateDestinationBrokerSnapshot(
   const maxAgeMs = options.maxAgeMs ?? DESTINATION_SNAPSHOT_MAX_AGE_MS;
   if (nowMs - fetchedMs > maxAgeMs || fetchedMs - nowMs > maxAgeMs) {
     return { ok: false, reason: "stale_snapshot" };
+  }
+  if (options.notBeforeMs != null && fetchedMs <= options.notBeforeMs) {
+    return { ok: false, reason: "pre_dispatch_snapshot" };
   }
   if (!Array.isArray(report.openPositions)) {
     return { ok: false, reason: "missing_open_positions" };
@@ -268,13 +271,18 @@ export async function reconcileFollowObligation(
 ): Promise<FollowReconcileOutcome> {
   if (!probeBroker) return { status: "unavailable" };
   if (obligation.ticket == null) return { status: "unavailable" };
+  if (obligation.dispatchedAt == null) return { status: "unavailable" };
   let raw: unknown;
   try {
     raw = await probeBroker(obligation.broker);
   } catch {
     return { status: "unavailable" };
   }
-  const validated = validateDestinationBrokerSnapshot(obligation.broker, raw, options);
+  const validated = validateDestinationBrokerSnapshot(obligation.broker, raw, {
+    nowMs: options.nowMs,
+    maxAgeMs: options.maxAgeMs,
+    notBeforeMs: obligation.dispatchedAt,
+  });
   if (!validated.ok) return { status: "unavailable" };
   const snapshot = validated.snapshot;
   if (obligation.kind === "modify") {
@@ -425,6 +433,7 @@ async function modifyFollowGroup(
       attempts: (existing?.attempts ?? 0) + 1,
       updatedAt: now,
       generation: null as number | null,
+      dispatchedAt: now,
     };
     book.upsert({ ...base, status: "queued", reason: "awaiting destination confirmation" });
     const symbol =
@@ -538,6 +547,7 @@ async function closeFollowGroup(
       attempts: (existing?.attempts ?? 0) + 1,
       updatedAt: now,
       generation: null as number | null,
+      dispatchedAt: now,
     };
     // Record before checking the session: if disarm interrupts the loop, the
     // remaining destination stays recoverable for the next armed poll.
@@ -745,6 +755,7 @@ export async function executeFtmoFollowPlan(
           attempts: (book.get(key)?.attempts ?? 0) + 1,
           updatedAt: now,
           generation: null,
+          dispatchedAt: now,
         });
         continue;
       }

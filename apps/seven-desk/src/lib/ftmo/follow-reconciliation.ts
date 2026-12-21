@@ -37,6 +37,8 @@ export interface FollowObligation {
   attempts: number;
   updatedAt: number;
   generation: number | null;
+  /** Epoch ms when the destination request was submitted. */
+  dispatchedAt: number | null;
 }
 
 export function followObligationKey(kind: FollowObligationKind, positionId: string): string {
@@ -163,6 +165,7 @@ export function reconstructFollowObligations(
         attempts: 0,
         updatedAt: now,
         generation: null,
+        dispatchedAt: null,
       });
     }
   }

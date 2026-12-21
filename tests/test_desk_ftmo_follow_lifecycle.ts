@@ -633,7 +633,7 @@ function destinationReport(
     connectionStatus: "connected",
     login: WSF_LOGIN,
     server: WSF_SERVER,
-    fetchedAt: new Date(NOW - 1_000).toISOString(),
+    fetchedAt: new Date(NOW + 1_000).toISOString(),
     openPositions: positions,
     pendingOrders: pendings,
     ...overrides,
@@ -987,6 +987,86 @@ for (const [label, rearm] of [
   assert.equal(h.calls.length, 2, "valid snapshot permits retry");
   assert.equal(row(h.desk, "leg_wsf").sl, 1.1, "valid retry confirms");
   assert.equal(h.session.obligations.all().length, 0, "valid snapshot resolves obligation");
+}
+
+// R19: recent but pre-dispatch destination evidence cannot resolve an
+// outstanding modify or close obligation.
+{
+  // Modify path.
+  let probe: unknown = null;
+  let firstAttempt = true;
+  const h = makeFollowHarness({
+    initialDesk: deskWithLegs([
+      slaveLeg("leg_wsf", "wsf", ACCOUNT_IDS.wsf, "grp_follow_42", 742, 1.0, 3.0),
+    ]),
+    postOrder: async () => {
+      if (firstAttempt) {
+        firstAttempt = false;
+        return failResult("timeout", "deadline");
+      }
+      return okResult();
+    },
+    probeBroker: async () => probe,
+  });
+  await h.run(reportWithLevels(1.1, 3.0));
+  assert.equal(h.calls.length, 1, "R19 modify timeout dispatched");
+  probe = destinationReport(
+    [
+      { ticket: 742, symbol: "EURUSD", side: "buy", volume: 0.01, open_price: 1.08, stop_loss: 1.1, take_profit: 3.0, profit: 0, magic: 0, status: "open" },
+    ],
+    [],
+    { fetchedAt: new Date(NOW - 1_000).toISOString() }
+  );
+  await h.run(reportWithLevels(1.1, 3.0));
+  assert.equal(h.calls.length, 1, "R19 pre-dispatch modify evidence cannot confirm");
+  assert.equal(row(h.desk, "leg_wsf").sl, 1.0, "R19 pre-dispatch evidence leaves protection unchanged");
+  assert.equal(h.session.obligations.get("modify:leg_wsf")?.status, "timeout", "R19 modify obligation preserved");
+  probe = destinationReport(
+    [
+      { ticket: 742, symbol: "EURUSD", side: "buy", volume: 0.01, open_price: 1.08, stop_loss: 1.1, take_profit: 3.0, profit: 0, magic: 0, status: "open" },
+    ],
+    [],
+    { fetchedAt: new Date(NOW + 1_000).toISOString() }
+  );
+  await h.run(reportWithLevels(1.1, 3.0));
+  assert.equal(h.calls.length, 1, "R19 post-dispatch evidence resolves without resend");
+  assert.equal(row(h.desk, "leg_wsf").sl, 1.1, "R19 post-dispatch evidence confirms protection");
+  assert.equal(h.session.obligations.all().length, 0, "R19 modify obligation resolved");
+}
+{
+  // Close path.
+  let probe: unknown = null;
+  let firstAttempt = true;
+  const h = makeFollowHarness({
+    initialDesk: deskWithLegs([
+      slaveLeg("leg_wsf", "wsf", ACCOUNT_IDS.wsf, "grp_follow_42", 742, 1.0, 3.0),
+    ]),
+    postOrder: async () => {
+      if (firstAttempt) {
+        firstAttempt = false;
+        return failResult("timeout", "close deadline");
+      }
+      return okResult();
+    },
+    probeBroker: async () => probe,
+  });
+  const emptyReport = reportWithLevels(1.0, 3.0, true);
+  await h.run(emptyReport);
+  assert.equal(h.calls.length, 1, "R19 close timeout dispatched");
+  probe = destinationReport([], [], {
+    fetchedAt: new Date(NOW - 1_000).toISOString(),
+  });
+  await h.run(emptyReport);
+  assert.equal(h.calls.length, 1, "R19 pre-dispatch close evidence cannot confirm");
+  assert.ok(h.desk.positions.some((r) => r.id === "leg_wsf"), "R19 pre-dispatch close keeps row");
+  assert.equal(h.session.obligations.get("close:leg_wsf")?.status, "timeout", "R19 close obligation preserved");
+  probe = destinationReport([], [], {
+    fetchedAt: new Date(NOW + 1_000).toISOString(),
+  });
+  await h.run(emptyReport);
+  assert.equal(h.calls.length, 1, "R19 post-dispatch close evidence resolves without resend");
+  assert.ok(!h.desk.positions.some((r) => r.id === "leg_wsf"), "R19 confirmed close drops row");
+  assert.equal(h.session.obligations.all().length, 0, "R19 close obligation resolved");
 }
 
 // R14/R15/R16: a changed target during timeout stays outstanding until the
