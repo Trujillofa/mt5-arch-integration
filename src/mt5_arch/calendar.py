@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import csv
 import json
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict
@@ -55,6 +57,18 @@ class CalendarCsvError(ValueError):
 
 class ServerClockError(ValueError):
     """Server timestamp cannot be converted unambiguously to UTC."""
+
+
+ClockRuleStatus = Literal["verified", "unverified", "contradictory"]
+
+
+@dataclass(frozen=True)
+class ServerClockRule:
+    """Per-broker server wall-clock rule with evidence status."""
+
+    base_tz: str
+    offset_hours: int
+    status: ClockRuleStatus = "unverified"
 
 
 class CalendarValue(BaseModel):
@@ -139,6 +153,8 @@ def load_calendar_csv(path: Path | str) -> list[CalendarValue]:
     """Load and strictly validate an exported ``calendar_values_*.csv`` file."""
     csv_path = Path(path)
     rows: list[CalendarValue] = []
+    seen_value_ids: dict[int, int] = {}
+    country_currency: dict[str, str] = {}
     with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.reader(handle)
         try:
@@ -159,14 +175,40 @@ def load_calendar_csv(path: Path | str) -> list[CalendarValue]:
                 )
             cells = dict(zip(CALENDAR_COLUMNS, raw_row, strict=True))
             period_raw = cells["period"].strip()
+            value_id = _parse_int(cells["value_id"], line=line, field="value_id")
+            if value_id in seen_value_ids:
+                raise CalendarCsvError(
+                    f"line {line}: duplicate value_id {value_id} "
+                    f"(first seen on line {seen_value_ids[value_id]})"
+                )
+            seen_value_ids[value_id] = line
+            country_code = cells["country_code"].strip().upper()
+            currency = cells["currency"].strip().upper()
+            event_code = cells["event_code"].strip()
+            event_name = cells["event_name"].strip()
+            if len(country_code) != 2 or not country_code.isalpha():
+                raise CalendarCsvError(f"line {line}: invalid country_code {country_code!r}")
+            if len(currency) != 3 or not currency.isalpha():
+                raise CalendarCsvError(f"line {line}: invalid currency {currency!r}")
+            if not event_code:
+                raise CalendarCsvError(f"line {line}: event_code is required")
+            if not event_name:
+                raise CalendarCsvError(f"line {line}: event_name is required")
+            prior_currency = country_currency.get(country_code)
+            if prior_currency is not None and prior_currency != currency:
+                raise CalendarCsvError(
+                    f"line {line}: country {country_code} currency mismatch "
+                    f"{currency!r} vs {prior_currency!r}"
+                )
+            country_currency[country_code] = currency
             rows.append(
                 CalendarValue(
-                    value_id=_parse_int(cells["value_id"], line=line, field="value_id"),
+                    value_id=value_id,
                     event_id=_parse_int(cells["event_id"], line=line, field="event_id"),
-                    event_code=cells["event_code"].strip(),
-                    event_name=cells["event_name"].strip(),
-                    country_code=cells["country_code"].strip(),
-                    currency=cells["currency"].strip(),
+                    event_code=event_code,
+                    event_name=event_name,
+                    country_code=country_code,
+                    currency=currency,
                     importance=_parse_int(cells["importance"], line=line, field="importance"),
                     event_type=_parse_int(cells["event_type"], line=line, field="event_type"),
                     sector=_parse_int(cells["sector"], line=line, field="sector"),
@@ -224,8 +266,21 @@ def _parse_tz_rule(broker: str, raw: object) -> tuple[str, int]:
     raise ServerClockError(f"broker {broker!r}: invalid server_tz_rule {raw!r}")
 
 
-def load_server_tz_rules(path: Path | None = None) -> dict[str, tuple[str, int]]:
-    """Load per-broker server clock rules; unknown/missing table -> empty mapping."""
+def _parse_clock_rule_status(broker: str, raw: object) -> ClockRuleStatus:
+    status = "unverified"
+    if isinstance(raw, dict):
+        candidate = raw.get("status")
+        if candidate is None and isinstance(raw.get("server_tz_rule"), dict):
+            candidate = raw["server_tz_rule"].get("status")
+        if candidate is not None:
+            status = candidate
+    if status not in ("verified", "unverified", "contradictory"):
+        raise ServerClockError(f"broker {broker!r}: invalid clock rule status {status!r}")
+    return status  # type: ignore[return-value]
+
+
+def load_server_clock_rules(path: Path | None = None) -> dict[str, ServerClockRule]:
+    """Load per-broker server clock rules with evidence status."""
     loc = path or _server_tz_rules_path()
     try:
         data = json.loads(loc.read_text(encoding="utf-8"))
@@ -234,7 +289,7 @@ def load_server_tz_rules(path: Path | None = None) -> dict[str, tuple[str, int]]
     raw_rules = data.get(SERVER_TZ_RULES_KEY)
     if not isinstance(raw_rules, dict):
         return {}
-    rules: dict[str, tuple[str, int]] = {}
+    rules: dict[str, ServerClockRule] = {}
     for broker, raw in raw_rules.items():
         if broker.startswith("_"):
             continue
@@ -245,16 +300,36 @@ def load_server_tz_rules(path: Path | None = None) -> dict[str, tuple[str, int]]
             raise ServerClockError(
                 f"broker {broker!r}: unknown base timezone {tz_name!r}"
             ) from exc
-        rules[broker.strip().lower()] = (tz_name, offset_hours)
+        rules[broker.strip().lower()] = ServerClockRule(
+            base_tz=tz_name,
+            offset_hours=offset_hours,
+            status=_parse_clock_rule_status(broker, raw),
+        )
     return rules
 
 
-def server_to_utc(ts_server: datetime, broker: str) -> datetime:
+def load_server_tz_rules(path: Path | None = None) -> dict[str, tuple[str, int]]:
+    """Backward-compatible tuple view of ``load_server_clock_rules``."""
+    return {
+        broker: (rule.base_tz, rule.offset_hours)
+        for broker, rule in load_server_clock_rules(path).items()
+    }
+
+
+def server_to_utc(
+    ts_server: datetime,
+    broker: str,
+    *,
+    rules_path: Path | None = None,
+    require_verified: bool = False,
+) -> datetime:
     """Convert a naive MT5 trade-server timestamp to timezone-aware UTC.
 
     The broker rule is per-date (server wall = base timezone local wall +
-    offset hours), so US DST transitions are followed. Naive input only;
-    unknown brokers, ambiguous fall-back times, and nonexistent local times raise.
+    offset hours), so US DST transitions are followed. Unknown brokers and
+    contradictory clock rules always raise. ``require_verified=True`` also
+    rejects configured-but-unverified rules for timestamp-dependent research;
+    default mode permits them for diagnostic exports only.
     """
     if not isinstance(ts_server, datetime):
         raise TypeError("ts_server must be a datetime")
@@ -265,13 +340,23 @@ def server_to_utc(ts_server: datetime, broker: str) -> datetime:
     name = str(broker or "").strip().lower()
     if not name:
         raise ServerClockError("broker is required to convert server time")
-    rules = load_server_tz_rules()
+    rules = load_server_clock_rules(rules_path)
     if name not in rules:
         raise ServerClockError(
             f"unknown broker for server-clock conversion: {broker!r} "
             "(add a server_tz_rule entry; refusing to guess)"
         )
-    tz_name, offset_hours = rules[name]
+    rule = rules[name]
+    if rule.status == "contradictory":
+        raise ServerClockError(
+            f"broker {broker!r} has contradictory server-clock evidence; conversion blocked"
+        )
+    if require_verified and rule.status != "verified":
+        raise ServerClockError(
+            f"broker {broker!r} server-clock rule is {rule.status!r}, not verified; "
+            "require a lag-zero comparison before timestamp-dependent research"
+        )
+    tz_name, offset_hours = rule.base_tz, rule.offset_hours
     tz = ZoneInfo(tz_name)
     local_naive = ts_server - timedelta(hours=offset_hours)
     local_first = local_naive.replace(tzinfo=tz, fold=0)

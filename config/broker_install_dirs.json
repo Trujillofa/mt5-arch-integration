@@ -15,55 +15,64 @@
     "vantage": {
       "server_tz_rule": {
         "base_tz": "America/New_York",
-        "offset_hours": 7
+        "offset_hours": 7,
+        "status": "unverified"
       }
     },
     "fpmarkets": {
       "server_tz_rule": {
         "base_tz": "America/New_York",
-        "offset_hours": 7
+        "offset_hours": 7,
+        "status": "unverified"
       }
     },
     "wsf": {
       "server_tz_rule": {
         "base_tz": "America/New_York",
-        "offset_hours": 7
+        "offset_hours": 7,
+        "status": "unverified"
       }
     },
     "fundednext": {
       "server_tz_rule": {
         "base_tz": "America/New_York",
-        "offset_hours": 7
+        "offset_hours": 7,
+        "status": "unverified"
       }
     },
     "ftmo": {
       "server_tz_rule": {
         "base_tz": "America/New_York",
-        "offset_hours": 7
+        "offset_hours": 7,
+        "status": "unverified"
       }
     },
     "alphacapital": {
       "server_tz_rule": {
         "base_tz": "America/New_York",
-        "offset_hours": 7
+        "offset_hours": 7,
+        "status": "unverified"
       }
     },
     "fundingpips": {
       "server_tz_rule": {
         "base_tz": "America/New_York",
-        "offset_hours": 7
+        "offset_hours": 7,
+        "status": "unverified"
       }
     },
     "neomaa": {
       "server_tz_rule": {
         "base_tz": "America/New_York",
-        "offset_hours": 7
+        "offset_hours": 7,
+        "status": "unverified"
       }
     },
     "fortraders": {
       "server_tz_rule": {
         "base_tz": "America/New_York",
-        "offset_hours": 7
+        "offset_hours": 7,
+        "status": "unverified"
       }
     }
   }

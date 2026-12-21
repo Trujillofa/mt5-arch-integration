@@ -164,3 +164,63 @@ def test_platform_calendar_imports_no_research_modules() -> None:
         not module.startswith(("backtest", "live_trader", "fetch_data", "scripts"))
         for module in imports
     )
+
+
+def test_utf8_event_names_round_trip(tmp_path: Path) -> None:
+    row = (
+        '5,1004,ecb-speech,"Président & ""Euro, zone"" 日本",EU,EUR,2,0,1,1,0,0,1,1,'
+        "2026.07.03 15:30:00,,1,0.25,0.20,0.10,,0"
+    )
+    rows = load_calendar_csv(_write(tmp_path, [row]))
+    assert rows[0].event_name == 'Président & "Euro, zone" 日本'
+
+
+def test_duplicate_value_id_rejected(tmp_path: Path) -> None:
+    dup = ROWS[0].replace("1,1001", "1,1002", 1)  # same value_id 1, different event
+    with pytest.raises(CalendarCsvError, match="duplicate value_id"):
+        load_calendar_csv(_write(tmp_path, [ROWS[0], dup]))
+
+
+def test_country_currency_mismatch_rejected(tmp_path: Path) -> None:
+    bad = ROWS[1].replace(",US,USD,", ",US,EUR,", 1)
+    with pytest.raises(CalendarCsvError, match="currency mismatch"):
+        load_calendar_csv(_write(tmp_path, [ROWS[0], bad]))
+
+
+def test_invalid_country_and_currency_rejected(tmp_path: Path) -> None:
+    bad_country = ROWS[0].replace(",US,USD,", ",USA,USD,", 1)
+    with pytest.raises(CalendarCsvError, match="invalid country_code"):
+        load_calendar_csv(_write(tmp_path, [bad_country]))
+    bad_currency = ROWS[0].replace(",US,USD,", ",US,US$,", 1)
+    with pytest.raises(CalendarCsvError, match="invalid currency"):
+        load_calendar_csv(_write(tmp_path, [bad_currency]))
+
+
+def test_clock_rule_statuses_gate_research(tmp_path: Path) -> None:
+    from mt5_arch.calendar import load_server_clock_rules
+
+    rules = load_server_clock_rules()
+    assert rules["vantage"].status == "unverified"
+    with pytest.raises(ServerClockError, match="not verified"):
+        server_to_utc(datetime(2026, 1, 9, 15, 30), "vantage", require_verified=True)
+
+    def _rules(status: str) -> Path:
+        p = tmp_path / f"rules_{status}.json"
+        p.write_text(
+            '{"_server_tz_rules":{"vantage":{"server_tz_rule":'
+            '{"base_tz":"America/New_York","offset_hours":7,"status":"' + status + '"}}}}',
+            encoding="utf-8",
+        )
+        return p
+
+    verified = server_to_utc(
+        datetime(2026, 1, 9, 15, 30),
+        "vantage",
+        rules_path=_rules("verified"),
+        require_verified=True,
+    )
+    assert verified == datetime(2026, 1, 9, 13, 30, tzinfo=UTC)
+    with pytest.raises(ServerClockError, match="contradictory"):
+        server_to_utc(datetime(2026, 1, 9, 15, 30), "vantage", rules_path=_rules("contradictory"))
+    with pytest.raises(ServerClockError, match="invalid clock rule status"):
+        load_server_clock_rules(_rules("bogus"))

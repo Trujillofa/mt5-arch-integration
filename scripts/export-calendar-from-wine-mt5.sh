@@ -10,6 +10,8 @@ export_wine_env
 require_cmd wine
 require_cmd python3
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=lib_exporter.sh
+source "$SCRIPT_DIR/lib_exporter.sh"
 
 COUNTRIES="${COUNTRIES:-US,EU,GB,JP,AU,CA,CH,NZ,CN}"
 FROM_DATE="${FROM_DATE:-2015.01.01 00:00:00}"
@@ -44,54 +46,16 @@ T64="$(find_terminal64)"
 MT5_DIR="$(dirname "$T64")"
 [[ -f "$MT5_DIR/MetaEditor64.exe" ]] || die "MetaEditor64.exe missing in $MT5_DIR"
 
+exporter_acquire_lock "$WINEPREFIX"
+exporter_prepare_prefix "$WINEPREFIX"
+PRE_EXPORT_PIDS="$(exporter_snapshot_pids "$WINEPREFIX")"
+
 mkdir -p "$MT5_DIR/MQL5/Scripts" "$MT5_DIR/MQL5/Presets" "$MT5_DIR/MQL5/Files/mt5_arch/calendar"
 cp -f "$REPO_ROOT/mql5/Scripts/ExportEconomicCalendar.mq5" "$MT5_DIR/MQL5/Scripts/"
 ME="$MT5_DIR/MetaEditor64.exe"
 info "Compiling ExportEconomicCalendar.mq5..."
 ( cd "$MT5_DIR/MQL5/Scripts" && wine "$ME" /compile:"ExportEconomicCalendar.mq5" /log >/dev/null 2>&1 || true )
 [[ -f "$MT5_DIR/MQL5/Scripts/ExportEconomicCalendar.ex5" ]] || die "compile failed — open MetaEditor log"
-
-kill_prefix_terminals() {
-  python3 - <<'PY'
-import os, signal, time
-from pathlib import Path
-
-want = Path(os.environ["WINEPREFIX"]).resolve()
-pids = []
-for p in Path("/proc").iterdir():
-    if not p.name.isdigit():
-        continue
-    try:
-        cmd = (p / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace")
-        if "terminal64" not in cmd:
-            continue
-        env = (p / "environ").read_bytes().split(b"\x00")
-        wp = ""
-        for e in env:
-            if e.startswith(b"WINEPREFIX="):
-                wp = e.decode("utf-8", "replace").split("=", 1)[1]
-                break
-        if not wp:
-            continue
-        if Path(wp).expanduser().resolve() != want:
-            continue
-        pids.append(int(p.name))
-    except (OSError, PermissionError, ValueError):
-        continue
-for sig in (signal.SIGTERM, signal.SIGKILL):
-    for pid in pids:
-        try:
-            os.kill(pid, sig)
-            print(f"sent {sig.name} to prefix terminal pid={pid}")
-        except ProcessLookupError:
-            pass
-    if sig == signal.SIGTERM and pids:
-        time.sleep(2)
-print(f"prefix_terminal_pids={pids}")
-PY
-}
-info "Stopping terminal64 only in this WINEPREFIX..."
-kill_prefix_terminals
 
 LOGIN=$(python3 - "$MT5_DIR/Config/common.ini" <<'PY'
 import sys
@@ -213,6 +177,7 @@ timeout "$TIMEOUT_S" wine ./terminal64.exe /portable /config:export_calendar.ini
 rc=$?
 set -e
 info "wine exit_code=$rc"
+exporter_cleanup_own_terminals "$WINEPREFIX" "$PRE_EXPORT_PIDS" "export_calendar.ini" || true
 EXPORT_MARK_END="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 python3 - "$OUT_DIR" "$REPO_ROOT" "$RUN_ID" "$LOGIN" "$SERVER" "$BROKER" "$WINEPREFIX" "$MT5_DIR" "$PRE_EXPORT_EPOCH" "$rc" "$EXPORT_MARK_START" "$EXPORT_MARK_END" <<'PY'
@@ -242,6 +207,20 @@ else:
         complete = {}
 
 if complete:
+    if complete.get("schema_version") != 1:
+        errs.append("schema_version_mismatch")
+    if complete.get("exporter_version") != "1.0.0":
+        errs.append("exporter_version_mismatch")
+    if complete.get("clock_rule") != "America/New_York+7h":
+        errs.append("clock_rule_mismatch")
+    if complete.get("clock_rule_version") != 1:
+        errs.append("clock_rule_version_mismatch")
+    if complete.get("failed_queries") not in (0, None):
+        errs.append("complete_failed_queries")
+    if complete.get("metadata_missing") not in (0, None):
+        errs.append("complete_metadata_missing")
+    if complete.get("countries_missing"):
+        errs.append("complete_countries_missing")
     if not complete.get("ok"):
         errs.append("complete_ok_false")
     if not complete.get("terminal_connected"):
@@ -291,14 +270,25 @@ else:
     sha = hashlib.sha256(csv_path.read_bytes()).hexdigest()
     if complete.get("csv_sha256") != sha:
         errs.append("csv_sha256_mismatch")
-    header = csv_path.read_text(encoding="utf-8", errors="replace").splitlines()[0]
-    expected_header = (
-        "value_id,event_id,event_code,event_name,country_code,currency,importance,"
-        "event_type,sector,frequency,time_mode,unit,multiplier,digits,time_server,"
-        "period,revision,actual,forecast,prev,revised_prev,impact_type"
-    )
-    if header != expected_header:
-        errs.append(f"csv_header_mismatch:{header!r}")
+    try:
+        csv_lines = csv_path.read_text(encoding="utf-8-sig").splitlines()
+    except UnicodeDecodeError as exc:
+        errs.append(f"csv_utf8_error:{exc}")
+        csv_lines = []
+    if csv_lines:
+        header = csv_lines[0]
+        expected_header = (
+            "value_id,event_id,event_code,event_name,country_code,currency,importance,"
+            "event_type,sector,frequency,time_mode,unit,multiplier,digits,time_server,"
+            "period,revision,actual,forecast,prev,revised_prev,impact_type"
+        )
+        if header != expected_header:
+            errs.append(f"csv_header_mismatch:{header!r}")
+        data_rows = sum(1 for line in csv_lines[1:] if line.strip())
+        if isinstance(complete.get("rows"), int) and data_rows != complete["rows"]:
+            errs.append(f"csv_row_count_mismatch:{data_rows}!={complete['rows']}")
+    else:
+        errs.append("csv_empty")
 
 if errs:
     print("EXPORT_FAIL:", "; ".join(errs), file=sys.stderr)
@@ -310,10 +300,16 @@ manifest_dir = results_dir / "manifests"
 broker_dir.mkdir(parents=True, exist_ok=True)
 manifest_dir.mkdir(parents=True, exist_ok=True)
 dest_csv = broker_dir / csv_path.name
-dest_csv.write_bytes(csv_path.read_bytes())
+tmp_csv = dest_csv.with_name(f".{dest_csv.name}.{run_id}.tmp")
+tmp_csv.write_bytes(csv_path.read_bytes())
+tmp_csv.replace(dest_csv)
 manifest = dict(complete)
+manifest.pop("shell_login", None)
+manifest.pop("account_login", None)
 manifest.update({
-    "shell_login": int(login) if str(login).isdigit() else login,
+    "schema_version": 1,
+    "exporter_version": "1.0.0",
+    "shell_login_redacted": True,
     "shell_server": server,
     "wineprefix": wineprefix,
     "mt5_dir": mt5_dir,
@@ -325,7 +321,9 @@ manifest.update({
     "csv_sha256": sha,
 })
 manifest_path = manifest_dir / f"{broker}_{run_id}.json"
-manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+tmp_manifest = manifest_path.with_name(f".{manifest_path.name}.{run_id}.tmp")
+tmp_manifest.write_text(json.dumps(manifest, indent=2) + "\n")
+tmp_manifest.replace(manifest_path)
 print(json.dumps({
     "ok": True,
     "broker": broker,

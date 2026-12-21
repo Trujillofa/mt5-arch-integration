@@ -24,6 +24,14 @@ string g_last_time  = "";
 long   g_total_rows = 0;
 string g_country_codes[];
 long   g_country_counts[];
+string g_requested_countries[];
+string g_resolved_countries[];
+string g_missing_countries[];
+long   g_duplicate_values = 0;
+long   g_metadata_missing = 0;
+long   g_failed_queries = 0;
+long   g_valid_empty_chunks = 0;
+long   g_chunks_exported = 0;
 
 //+------------------------------------------------------------------+
 string JEsc(const string s)
@@ -141,6 +149,26 @@ string CountryRowsJson()
    return out;
   }
 
+string StringArrayJson(const string &items[])
+  {
+   string out = "[";
+   int n = ArraySize(items);
+   for(int i = 0; i < n; i++)
+     {
+      if(i > 0)
+         out += ",";
+      out += "\"" + JEsc(items[i]) + "\"";
+     }
+   return out + "]";
+  }
+
+void AddString(string &arr[], const string value)
+  {
+   int n = ArraySize(arr);
+   ArrayResize(arr, n + 1);
+   arr[n] = value;
+  }
+
 string ValueCsv(const MqlCalendarValue &v, const MqlCalendarEvent &ev,
                 const string country_code, const string currency)
   {
@@ -206,7 +234,7 @@ void WriteCompletion(const bool ok, const string broker,
                      const string challenge_raw, const string run_id)
   {
    string path = InpOutDir + "\\calendar_export_complete.json";
-   int h = FileOpen(path, FILE_WRITE | FILE_TXT | FILE_ANSI);
+   int h = FileOpen(path, FILE_WRITE | FILE_TXT | FILE_ANSI, 0, CP_UTF8);
    if(h == INVALID_HANDLE)
      {
       Print("WriteCompletion FileOpen fail err=", GetLastError(), " path=", path);
@@ -217,6 +245,8 @@ void WriteCompletion(const bool ok, const string broker,
    string company = AccountInfoString(ACCOUNT_COMPANY);
    bool connected = (bool)TerminalInfoInteger(TERMINAL_CONNECTED);
    string j = "{";
+   j += "\"schema_version\":1,";
+   j += "\"exporter_version\":\"1.0.0\",";
    j += "\"ok\":" + (ok ? "true" : "false") + ",";
    j += "\"run_id\":\"" + JEsc(run_id) + "\",";
    j += "\"challenge_echo\":\"" + JEsc(challenge_raw) + "\",";
@@ -229,8 +259,18 @@ void WriteCompletion(const bool ok, const string broker,
    j += "\"time_trade_server\":\"" + TimeToString(TimeTradeServer(), TIME_DATE | TIME_SECONDS) + "\",";
    j += "\"time_gmt\":\"" + TimeToString(TimeGMT(), TIME_DATE | TIME_SECONDS) + "\",";
    j += "\"finished_server\":\"" + TimeToString(TimeCurrent(), TIME_DATE | TIME_SECONDS) + "\",";
+   j += "\"clock_rule\":\"America/New_York+7h\",";
+   j += "\"clock_rule_version\":1,";
    j += "\"rows\":" + IntegerToString(g_total_rows) + ",";
    j += "\"rows_by_country\":" + CountryRowsJson() + ",";
+   j += "\"countries_requested\":" + StringArrayJson(g_requested_countries) + ",";
+   j += "\"countries_resolved\":" + StringArrayJson(g_resolved_countries) + ",";
+   j += "\"countries_missing\":" + StringArrayJson(g_missing_countries) + ",";
+   j += "\"duplicate_values\":" + IntegerToString(g_duplicate_values) + ",";
+   j += "\"metadata_missing\":" + IntegerToString(g_metadata_missing) + ",";
+   j += "\"failed_queries\":" + IntegerToString(g_failed_queries) + ",";
+   j += "\"valid_empty_chunks\":" + IntegerToString(g_valid_empty_chunks) + ",";
+   j += "\"chunks_exported\":" + IntegerToString(g_chunks_exported) + ",";
    j += "\"first_time_server\":\"" + JEsc(g_first_time) + "\",";
    j += "\"last_time_server\":\"" + JEsc(g_last_time) + "\",";
    j += "\"csv_file\":\"" + JEsc(g_csv_name) + "\",";
@@ -283,12 +323,15 @@ void OnStart()
    MqlCalendarCountry all_countries[];
    ResetLastError();
    int n_countries = CalendarCountries(all_countries);
-   Print("CalendarCountries total=", n_countries, " err=", GetLastError());
+   int countries_err = GetLastError();
+   Print("CalendarCountries total=", n_countries, " err=", countries_err);
+   if(n_countries < 0 || countries_err != 0)
+      g_failed_queries++;
 
    string csv_name = "calendar_values_" + TimeToString(from, TIME_DATE) + "_" +
                      TimeToString(to, TIME_DATE) + ".csv";
    string csv_path = InpOutDir + "\\" + csv_name;
-   int hcsv = FileOpen(csv_path, FILE_WRITE | FILE_TXT | FILE_ANSI);
+   int hcsv = FileOpen(csv_path, FILE_WRITE | FILE_TXT | FILE_ANSI, 0, CP_UTF8);
    if(hcsv == INVALID_HANDLE)
      {
       Print("FATAL: CSV open fail err=", GetLastError(), " path=", csv_path);
@@ -301,33 +344,46 @@ void OnStart()
       "period,revision,actual,forecast,prev,revised_prev,impact_type\r\n");
 
    long seen_ids[];
-   int export_errors = 0;
-   for(int ci = 0; ci < n_countries; ci++)
+   for(int wi = 0; wi < want_n; wi++)
      {
-      string code = all_countries[ci].code;
-      bool wanted = false;
-      for(int wi = 0; wi < want_n; wi++)
+      string code = codes[wi];
+      StringTrimLeft(code);
+      StringTrimRight(code);
+      StringToUpper(code);
+      if(StringLen(code) == 0)
+         continue;
+      AddString(g_requested_countries, code);
+      int country_idx = -1;
+      for(int ci = 0; ci < n_countries; ci++)
         {
-         string want = codes[wi];
-         StringTrimLeft(want);
-         StringTrimRight(want);
-         if(StringCompare(code, want, false) == 0)
+         if(StringCompare(all_countries[ci].code, code, false) == 0)
            {
-            wanted = true;
+            country_idx = ci;
             break;
            }
         }
-      if(!wanted)
+      if(country_idx < 0)
+        {
+         AddString(g_missing_countries, code);
+         g_failed_queries++;
+         Print("WARN requested country missing from CalendarCountries: ", code);
          continue;
+        }
+      AddString(g_resolved_countries, code);
 
       MqlCalendarEvent events[];
       ResetLastError();
       int n_events = CalendarEventByCountry(code, events);
       int ev_err = GetLastError();
       Print("CalendarEventByCountry ", code, " events=", n_events, " err=", ev_err);
-      if(n_events <= 0)
+      if(n_events < 0 || ev_err != 0)
         {
-         export_errors++;
+         g_failed_queries++;
+         continue;
+        }
+      if(n_events == 0)
+        {
+         Print("CalendarEventByCountry ", code, " empty (err=0)");
          continue;
         }
 
@@ -348,33 +404,47 @@ void OnStart()
          Print("CalendarValueHistory ", code, " ", TimeToString(chunk_from, TIME_DATE),
                "..", TimeToString(chunk_to, TIME_DATE), " values=", n_values,
                " err=", vin_err);
-         if(n_values < 0)
-            export_errors++;
-         for(int vi = 0; vi < n_values; vi++)
+         if(n_values < 0 || vin_err != 0)
            {
-            MqlCalendarEvent ev;
-            if(!FindEvent(values[vi].event_id, events, ev))
+            g_failed_queries++;
+           }
+         else if(n_values == 0)
+           {
+            g_valid_empty_chunks++;
+           }
+         else
+           {
+            g_chunks_exported++;
+            for(int vi = 0; vi < n_values; vi++)
               {
-               Print("WARN event metadata missing event_id=", values[vi].event_id,
-                     " country=", code);
-               continue;
+               MqlCalendarEvent ev;
+               if(!FindEvent(values[vi].event_id, events, ev))
+                 {
+                  g_metadata_missing++;
+                  Print("WARN event metadata missing event_id=", values[vi].event_id,
+                        " country=", code);
+                  continue;
+                 }
+               if((int)ev.importance < (int)InpMinImportance)
+                  continue;
+               if(SeenValue(values[vi].id, seen_ids))
+                 {
+                  g_duplicate_values++;
+                  continue;
+                 }
+               int seen_n = ArraySize(seen_ids);
+               ArrayResize(seen_ids, seen_n + 1);
+               seen_ids[seen_n] = (long)values[vi].id;
+               string line = ValueCsv(values[vi], ev, code, all_countries[country_idx].currency);
+               FileWriteString(hcsv, line + "\r\n");
+               g_total_rows++;
+               AddCountryRow(code);
+               string ts = TimeToString(values[vi].time, TIME_DATE | TIME_SECONDS);
+               if(StringLen(g_first_time) == 0 || values[vi].time < StringToTime(g_first_time))
+                  g_first_time = ts;
+               if(StringLen(g_last_time) == 0 || values[vi].time > StringToTime(g_last_time))
+                  g_last_time = ts;
               }
-            if((int)ev.importance < (int)InpMinImportance)
-               continue;
-            if(SeenValue(values[vi].id, seen_ids))
-               continue;
-            int seen_n = ArraySize(seen_ids);
-            ArrayResize(seen_ids, seen_n + 1);
-            seen_ids[seen_n] = (long)values[vi].id;
-            string line = ValueCsv(values[vi], ev, code, all_countries[ci].currency);
-            FileWriteString(hcsv, line + "\r\n");
-            g_total_rows++;
-            AddCountryRow(code);
-            string ts = TimeToString(values[vi].time, TIME_DATE | TIME_SECONDS);
-            if(StringLen(g_first_time) == 0 || values[vi].time < StringToTime(g_first_time))
-               g_first_time = ts;
-            if(StringLen(g_last_time) == 0 || values[vi].time > StringToTime(g_last_time))
-               g_last_time = ts;
            }
          if(chunk_to >= to)
             break;
@@ -385,9 +455,12 @@ void OnStart()
 
    g_csv_name = csv_name;
    g_csv_sha = Sha256File(csv_path);
-   bool ok = (g_total_rows > 0 && StringLen(g_csv_sha) == 64 && export_errors == 0);
+   bool ok = (g_total_rows > 0 && StringLen(g_csv_sha) == 64 &&
+              g_failed_queries == 0 && g_metadata_missing == 0 &&
+              ArraySize(g_missing_countries) == 0);
    WriteCompletion(ok, broker, challenge_raw, run_id);
    Print("ExportEconomicCalendar done ok=", ok, " rows=", g_total_rows,
-         " csv=", csv_name, " errors=", export_errors, " NO ORDERS");
+         " failed_queries=", g_failed_queries, " metadata_missing=", g_metadata_missing,
+         " csv=", csv_name, " NO ORDERS");
   }
 //+------------------------------------------------------------------+
