@@ -1390,7 +1390,7 @@ export function reconstructFollowSession(deskPositions: Position[]): FollowSessi
   for (const row of deskPositions) {
     if (row.liveBroker !== "ftmo") continue;
     if (row.leftover === true) continue;
-    if (row.followOrigin === false) continue;
+    if (row.followOrigin !== true) continue;
     if (!row.groupId || row.liveOrder == null || row.liveOrder <= 0) continue;
     followGroups.set(row.liveOrder, row.groupId);
     if (row.livePending) {

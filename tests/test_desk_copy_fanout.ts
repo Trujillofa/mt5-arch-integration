@@ -702,9 +702,9 @@ assert.equal(rearmCloseAct[0]?.groupId, "grp_follow_7001");
 
 const legacyFollowRow = followDeskRow(7002, { groupId: "grp_follow_7002" });
 assert.equal(
-  reconstructFollowSession([legacyFollowRow]).followGroups.get(7002),
-  "grp_follow_7002",
-  "legacy follow row without followOrigin still reconstructs"
+  reconstructFollowSession([legacyFollowRow]).followGroups.has(7002),
+  false,
+  "legacy row without positive followOrigin stays unmanaged"
 );
 const placeOriginRow = followDeskRow(7003, {
   followOrigin: false,

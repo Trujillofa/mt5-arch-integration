@@ -16,7 +16,7 @@ import {
   freshnessRejectNote,
   inspectBridgeFreshness,
 } from "@/lib/bridge-freshness";
-import { readOpenPositionsFromDirs, readPendingOrdersFromDirs } from "@/lib/bridge-orders-read";
+import { readBridgeSnapshotFromDirs } from "@/lib/bridge-orders-read";
 import type { FtmoConnectionStatus, FtmoLiveReport } from "@/lib/ftmo/types";
 
 interface Snapshot {
@@ -167,6 +167,7 @@ export function probeFtmoLive(opts?: { poll?: boolean }): FtmoLiveReport {
     bridgeDirs,
     winePrefix: env.winePrefix,
   });
+  const snapshotRead = readBridgeSnapshotFromDirs(bridgeDirs, freshness);
   const fileBridgePresent = freshness.fileBridgePresent;
   const notes: string[] = [];
 
@@ -251,8 +252,10 @@ export function probeFtmoLive(opts?: { poll?: boolean }): FtmoLiveReport {
     hasPassword: env.hasMt5Password,
     bookHonesty,
     fetchNotes: notes,
-    pendingOrders: readPendingOrdersFromDirs(bridgeDirs, freshness),
-    openPositions: readOpenPositionsFromDirs(bridgeDirs, freshness),
+    pendingOrders: snapshotRead.pendings,
+    openPositions: snapshotRead.positions,
+    snapshotComplete: snapshotRead.complete,
+    snapshotIssues: snapshotRead.issues,
     nextSecretNeeded: live
       ? null
       : env.hasMt5Password

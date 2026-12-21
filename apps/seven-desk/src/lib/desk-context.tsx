@@ -12,7 +12,6 @@ import {
 } from "react";
 import {
   applyQuoteMarks,
-  diffFollowTickets,
   flattenAllTargets,
   liveCloseAlreadyFlat,
   liveGroupPositions,
@@ -61,6 +60,8 @@ import {
 } from "@/lib/desk-store";
 import type { BridgeOpenPosition, BridgePendingOrder } from "@/lib/bridge-orders";
 import { uid } from "@/lib/ids";
+import { runFtmoFollowPoll } from "@/lib/ftmo/follow-poll";
+import { ACCOUNT_IDS } from "@/lib/seed";
 import {
   alphaModifyBlocked,
   ftmoLiveMasterSymbolAllowed,
@@ -131,10 +132,7 @@ interface DeskApi {
     positions: BridgeOpenPosition[]
   ) => void;
   rememberFtmoBridge: (positions: BridgeOpenPosition[], pendings: BridgePendingOrder[]) => void;
-  followFtmoTerminal: (
-    positions: BridgeOpenPosition[],
-    pendings: BridgePendingOrder[]
-  ) => Promise<void>;
+  followFtmoTerminal: () => Promise<void>;
 }
 
 const DeskContext = createContext<DeskApi | null>(null);
@@ -624,23 +622,40 @@ export function DeskProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const followFtmoTerminal = useCallback(
-    async (positions: BridgeOpenPosition[], pendings: BridgePendingOrder[]) => {
-      const snapshot = getDeskSnapshot();
-      if (!snapshot.ftmoFollowTerminal) return;
-      const refs = {
-        wsf: wsfConfirm.current,
-        ftmo: ftmoConfirm.current,
-        fn: fnConfirm.current,
-        acg: acgConfirm.current,
-        fpips: fpipsConfirm.current,
-        neo: neoConfirm.current,
-        ftt: fttConfirm.current,
-      };
-      const catchup = takeFollowSlaveCatchup();
-      const diff = diffFollowTickets(getFollowSession(), positions, pendings, snapshot.positions);
-      setFollowSession(diff.next);
-      const sltpErr = liveCopySlTpError(snapshot);
-      for (const action of diff.actions) {
+    async () => {
+      await runFtmoFollowPoll({
+        fetchReport: async () => {
+          const response = await fetch("/api/ftmo/probe?poll=1", { cache: "no-store" });
+          if (!response.ok) throw new Error(`FTMO probe failed (${response.status})`);
+          return response.json();
+        },
+        isArmed: () => getDeskSnapshot().ftmoFollowTerminal,
+        getDesk: getDeskSnapshot,
+        getSession: getFollowSession,
+        applyPlan: (plan) => {
+          rememberFtmoBridgeStore(plan.positions, plan.pendings);
+          ingestBridgePendingsStore(ACCOUNT_IDS.ftmo, "ftmo", plan.pendings);
+          ingestBridgePositionsStore(ACCOUNT_IDS.ftmo, "ftmo", plan.positions);
+          setFollowSession(plan.diff.next);
+        },
+        executeActions: async (plan, isStillArmed) => {
+          const positions = plan.positions;
+          const pendings = plan.pendings;
+          const diff = plan.diff;
+          const refs = {
+            wsf: wsfConfirm.current,
+            ftmo: ftmoConfirm.current,
+            fn: fnConfirm.current,
+            acg: acgConfirm.current,
+            fpips: fpipsConfirm.current,
+            neo: neoConfirm.current,
+            ftt: fttConfirm.current,
+          };
+          const catchup = takeFollowSlaveCatchup();
+          const snapshot = getDeskSnapshot();
+          const sltpErr = liveCopySlTpError(snapshot);
+          for (const action of diff.actions) {
+            if (!isStillArmed()) return;
         if (action.kind === "open") {
           const groupId =
             diff.next.pendingToGroup.get(action.ticket) ?? diff.next.followGroups.get(action.ticket);
@@ -748,6 +763,7 @@ export function DeskProvider({ children }: { children: React.ReactNode }) {
         }
       }
       for (const groupId of catchup) {
+        if (!isStillArmed()) return;
         const pendingSlaves = getDeskSnapshot().positions.filter(
           (row) =>
             row.groupId === groupId &&
@@ -757,6 +773,7 @@ export function DeskProvider({ children }: { children: React.ReactNode }) {
             row.livePending
         );
         for (const row of pendingSlaves) {
+          if (!isStillArmed()) return;
           if (!row.liveBroker) continue;
           // Const keeps the LiveBroker narrowing across await (next build typecheck).
           const broker = row.liveBroker;
@@ -827,6 +844,8 @@ export function DeskProvider({ children }: { children: React.ReactNode }) {
           applyLiveCopyResult(eventId, opened, broker);
         }
       }
+        },
+      });
     },
     [fanOutLiveSlaves]
   );
