@@ -850,7 +850,12 @@ def _retired_entry_name(retirement_id: str) -> str:
 
 
 def _write_retirement_record(
-    retired_root: Path, retirement_id: str, source_generation: str, created_at: str
+    retired_root: Path,
+    retirement_id: str,
+    source_generation: str,
+    created_at: str,
+    source_inode: int,
+    source_dev: int,
 ) -> Path:
     """Durably record ownership outside the directory that will be deleted."""
     record_path = _retirement_record_path(retired_root, retirement_id)
@@ -861,6 +866,8 @@ def _write_retirement_record(
         "retirement_id": retirement_id,
         "retired_name": _retired_entry_name(retirement_id),
         "source_generation": source_generation,
+        "source_inode": int(source_inode),
+        "source_dev": int(source_dev),
         "created_utc": created_at,
     }
     with open(tmp_path, "w", encoding="utf-8") as handle:
@@ -899,6 +906,12 @@ def _read_retirement_record(path: Path) -> dict[str, Any] | None:
     if not isinstance(source, str) or "/" in source or "\\" in source or source in (".", ".."):
         return None
     if not (source.startswith(GENERATION_PREFIX) or source.startswith(STAGING_PREFIX)):
+        return None
+    inode = record.get("source_inode")
+    dev = record.get("source_dev")
+    if isinstance(inode, bool) or not isinstance(inode, int) or inode < 0:
+        return None
+    if isinstance(dev, bool) or not isinstance(dev, int) or dev < 0:
         return None
     return record
 
@@ -942,15 +955,29 @@ def _recover_retired_entries(generations: Path) -> None:
             continue
         retired_path = retired / str(record["retired_name"])
         source = generations / str(record["source_generation"])
-        if retired_path.exists() or retired_path.is_symlink():
+        retired_exists = retired_path.exists() or retired_path.is_symlink()
+        source_exists = source.exists() or source.is_symlink()
+        if retired_exists and source_exists:
+            raise CostReportError(
+                f"ambiguous retirement: both source and destination exist: {source} -> {retired_path}"
+            )
+        if retired_exists:
             if retired_path.is_symlink() or not retired_path.is_dir():
                 raise CostReportError(f"unmanaged or symlinked retired entry: {retired_path}")
+            stat = os.lstat(retired_path)
+            if stat.st_ino != record["source_inode"] or stat.st_dev != record["source_dev"]:
+                raise CostReportError(f"retirement identity mismatch: {retired_path}")
             _delete_retired_entry(retired_path)
-        elif source.exists() or source.is_symlink():
+        elif source_exists:
             if current_target == source.name:
                 raise CostReportError(f"refusing to retire current generation: {source}")
+            if source.is_symlink() or not source.is_dir():
+                raise CostReportError(f"unmanaged or symlinked generation directory: {source}")
+            stat = os.lstat(source)
+            if stat.st_ino != record["source_inode"] or stat.st_dev != record["source_dev"]:
+                raise CostReportError(f"retirement identity mismatch: {source}")
             staging = source.name.startswith(STAGING_PREFIX)
-            if source.is_symlink() or _read_owned_generation(source, staging=staging) is None:
+            if _read_owned_generation(source, staging=staging) is None:
                 raise CostReportError(f"unmanaged or symlinked generation directory: {source}")
             os.rename(source, retired_path)
             _delete_retired_entry(retired_path)
@@ -967,11 +994,14 @@ def _remove_owned_generation(path: Path, *, staging: bool = False) -> None:
         raise CostReportError(f"refusing to delete unmanaged generation directory: {path}")
     retired_root = _retired_area(path.parent)
     retirement_id = uuid.uuid4().hex
+    source_stat = path.stat()
     record_path = _write_retirement_record(
         retired_root,
         retirement_id,
         path.name,
         datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        source_stat.st_ino,
+        source_stat.st_dev,
     )
     retired_path = retired_root / _retired_entry_name(retirement_id)
     os.rename(path, retired_path)

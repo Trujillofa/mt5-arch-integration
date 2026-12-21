@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import shutil
 from collections import defaultdict
 from pathlib import Path
 
@@ -787,4 +788,97 @@ def test_r18_interrupted_retirement_recovers_from_durable_record(
     assert not any(p.name.startswith(bcr.RETIREMENT_RECORD_PREFIX) for p in retired.iterdir()), (
         "retirement record consumed"
     )
+    json.loads((out / "vantage.json").read_text(encoding="utf-8"))
+
+
+def test_r18b_ambiguous_retirement_preserves_source_and_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exports = tmp_path / "exports"
+    _write_export(exports)
+    rules = _write_clock_rules(tmp_path)
+    out = tmp_path / "out"
+    bcr.write_reports(exports, out, clock_rules_path=rules)
+    generations = out / ".generations"
+    old_gen = next(
+        p for p in generations.iterdir() if p.name.startswith(bcr.GENERATION_PREFIX) and p.is_dir()
+    )
+
+    real_rename = bcr.os.rename
+
+    def crash_before_rename(src: Path, dst: Path) -> None:
+        if Path(src) == old_gen:
+            raise OSError("simulated crash after retirement record, before rename")
+        real_rename(src, dst)
+
+    monkeypatch.setattr(bcr.os, "rename", crash_before_rename)
+    with pytest.raises(OSError, match="simulated crash after retirement record"):
+        bcr.write_reports(exports, out, clock_rules_path=rules)
+
+    retired = generations / bcr.RETIRED_DIRNAME
+    record_path = next(
+        p for p in retired.iterdir() if p.name.startswith(bcr.RETIREMENT_RECORD_PREFIX)
+    )
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    unrelated = retired / str(record["retired_name"])
+    unrelated.mkdir()
+    (unrelated / "notes.txt").write_text("keep\n", encoding="utf-8")
+
+    monkeypatch.setattr(bcr.os, "rename", real_rename)
+    with pytest.raises(bcr.CostReportError, match="ambiguous retirement"):
+        bcr.write_reports(exports, out, clock_rules_path=rules)
+    assert old_gen.is_dir(), "ambiguous recovery preserves the source generation"
+    assert (unrelated / "notes.txt").read_text(encoding="utf-8") == "keep\n"
+    assert record_path.is_file(), "ambiguous recovery preserves the durable record"
+
+    shutil.rmtree(unrelated)
+    bcr.write_reports(exports, out, clock_rules_path=rules)
+    assert not old_gen.exists(), "owned source retired after ambiguity is removed"
+    assert not record_path.exists(), "retirement record consumed after recovery"
+    json.loads((out / "vantage.json").read_text(encoding="utf-8"))
+
+
+def test_r18c_replacement_retirement_directory_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exports = tmp_path / "exports"
+    _write_export(exports)
+    rules = _write_clock_rules(tmp_path)
+    out = tmp_path / "out"
+    bcr.write_reports(exports, out, clock_rules_path=rules)
+    generations = out / ".generations"
+    old_gen = next(
+        p for p in generations.iterdir() if p.name.startswith(bcr.GENERATION_PREFIX) and p.is_dir()
+    )
+
+    real_rename = bcr.os.rename
+
+    def crash_before_rename(src: Path, dst: Path) -> None:
+        if Path(src) == old_gen:
+            raise OSError("simulated crash after retirement record, before rename")
+        real_rename(src, dst)
+
+    monkeypatch.setattr(bcr.os, "rename", crash_before_rename)
+    with pytest.raises(OSError, match="simulated crash after retirement record"):
+        bcr.write_reports(exports, out, clock_rules_path=rules)
+
+    retired = generations / bcr.RETIRED_DIRNAME
+    record_path = next(
+        p for p in retired.iterdir() if p.name.startswith(bcr.RETIREMENT_RECORD_PREFIX)
+    )
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    shutil.rmtree(old_gen)
+    unrelated = retired / str(record["retired_name"])
+    unrelated.mkdir()
+    (unrelated / "notes.txt").write_text("keep\n", encoding="utf-8")
+
+    monkeypatch.setattr(bcr.os, "rename", real_rename)
+    with pytest.raises(bcr.CostReportError, match="identity mismatch"):
+        bcr.write_reports(exports, out, clock_rules_path=rules)
+    assert (unrelated / "notes.txt").read_text(encoding="utf-8") == "keep\n"
+    assert record_path.is_file(), "identity mismatch preserves the durable record"
+
+    shutil.rmtree(unrelated)
+    bcr.write_reports(exports, out, clock_rules_path=rules)
+    assert not record_path.exists(), "retirement record consumed after cleanup"
     json.loads((out / "vantage.json").read_text(encoding="utf-8"))
