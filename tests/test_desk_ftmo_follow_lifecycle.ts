@@ -10,6 +10,11 @@ import {
   planFtmoFollowPoll,
   runFtmoFollowPoll,
 } from "../apps/seven-desk/src/lib/ftmo/follow-poll.ts";
+import { planFtmoProbeIngest } from "../apps/seven-desk/src/lib/ftmo/probe-ingest.ts";
+import {
+  getFollowGeneration,
+  setFtmoFollowTerminal,
+} from "../apps/seven-desk/src/lib/desk-store.ts";
 import { validateFtmoFollowSnapshot } from "../apps/seven-desk/src/lib/ftmo/snapshot.ts";
 import { ACCOUNT_IDS, seedDesk } from "../apps/seven-desk/src/lib/seed.ts";
 import type { DeskState } from "../apps/seven-desk/src/lib/types.ts";
@@ -86,6 +91,7 @@ function report(overrides: Record<string, unknown> = {}) {
   const result = await runFtmoFollowPoll({
     fetchReport: async () => report(),
     isArmed: () => true,
+    getGeneration: () => 1,
     getDesk: () => desk,
     getSession: () => session,
     applyPlan: (plan) => {
@@ -135,6 +141,7 @@ function report(overrides: Record<string, unknown> = {}) {
         }),
       }),
     isArmed: () => true,
+    getGeneration: () => 1,
     getDesk: () => desk,
     getSession: () => session,
     applyPlan: (plan) => {
@@ -169,6 +176,7 @@ for (const [label, overrides, reason] of [
   const result = await runFtmoFollowPoll({
     fetchReport: async () => report(overrides),
     isArmed: () => true,
+    getGeneration: () => 1,
     getDesk: () => desk,
     getSession: () => session,
     applyPlan: () => { applied = true; },
@@ -194,6 +202,7 @@ for (const [label, overrides] of [
   const result = await runFtmoFollowPoll({
     fetchReport: async () => report(overrides),
     isArmed: () => true,
+    getGeneration: () => 1,
     getDesk: () => desk,
     getSession: () => session,
     applyPlan: () => { applied = true; },
@@ -240,6 +249,7 @@ for (const [label, overrides] of [
   const desk = deskWithFollowRow(42);
   const session = reconstructFollowSession(desk.positions);
   let armed = true;
+  let generation = 1;
   let applied = false;
   let executed = false;
   let release: (value: unknown) => void = () => {};
@@ -247,6 +257,7 @@ for (const [label, overrides] of [
   const runPromise = runFtmoFollowPoll({
     fetchReport: () => pending,
     isArmed: () => armed,
+    getGeneration: () => generation,
     getDesk: () => desk,
     getSession: () => session,
     applyPlan: () => { applied = true; },
@@ -254,10 +265,85 @@ for (const [label, overrides] of [
     nowMs: () => NOW,
   });
   armed = false;
+  generation += 1;
   release(report());
   assert.deepEqual(await runPromise, { status: "disarmed" }, "A07 disarm during fetch");
   assert.equal(applied, false, "A07 no ingestion");
   assert.equal(executed, false, "A07 no execution");
+}
+
+// A07b: disarm followed by immediate rearm invalidates the old poll epoch.
+{
+  const desk = deskWithFollowRow(42, { sl: 1.0, tp: 3.0 });
+  const session = reconstructFollowSession(desk.positions);
+  let armed = true;
+  let generation = 1;
+  let applied = false;
+  let executed = false;
+  let release: (value: unknown) => void = () => {};
+  const pending = new Promise<unknown>((resolve) => { release = resolve; });
+  const runPromise = runFtmoFollowPoll({
+    fetchReport: () => pending,
+    isArmed: () => armed,
+    getGeneration: () => generation,
+    getDesk: () => desk,
+    getSession: () => session,
+    applyPlan: () => { applied = true; },
+    executeActions: async () => { executed = true; },
+    nowMs: () => NOW,
+  });
+  armed = false;
+  generation += 1;
+  armed = true;
+  generation += 1;
+  release(report());
+  assert.deepEqual(await runPromise, { status: "disarmed" }, "A07b stale epoch rejected");
+  assert.equal(applied, false, "A07b no ingestion");
+  assert.equal(executed, false, "A07b no execution");
+}
+
+// Probe/follow single-writer tests in both polling orders.
+{
+  // Card probe first while armed: it must not touch the authoritative desk.
+  let desk = deskWithFollowRow(42, { sl: 1.0, tp: 3.0 });
+  let session = reconstructFollowSession(desk.positions);
+  const beforeCard = desk;
+  const cardPlan = planFtmoProbeIngest({ report: report(), followArmed: true, nowMs: NOW });
+  assert.equal(cardPlan.ok, false, "armed card probe is display-only");
+  assert.equal(desk, beforeCard);
+  const executed: string[] = [];
+  const runtimeFirst = await runFtmoFollowPoll({
+    fetchReport: async () => report(),
+    isArmed: () => true,
+    getGeneration: () => 1,
+    getDesk: () => desk,
+    getSession: () => session,
+    applyPlan: (plan) => {
+      desk = upsertSnapshotPositions(
+        upsertSnapshotPendings(desk, ACCOUNT_IDS.ftmo, "ftmo", plan.pendings),
+        ACCOUNT_IDS.ftmo,
+        "ftmo",
+        plan.positions
+      );
+      session = plan.diff.next;
+    },
+    executeActions: async (plan) => {
+      for (const action of plan.diff.actions) executed.push(action.kind);
+    },
+    nowMs: () => NOW,
+  });
+  assert.equal(runtimeFirst.status, "ok");
+  assert.deepEqual(executed, ["modify"], "card-first still propagates modify");
+
+  // Runtime first while armed, then card probe: card must not overwrite.
+  const afterRuntime = desk;
+  const cardAfter = planFtmoProbeIngest({ report: report(), followArmed: true, nowMs: NOW });
+  assert.equal(cardAfter.ok, false, "armed card probe after runtime is display-only");
+  assert.equal(desk, afterRuntime, "card does not rewrite desk positions while armed");
+
+  // Unarmed card probe remains the normal writer.
+  const unarmed = planFtmoProbeIngest({ report: report(), followArmed: false, nowMs: NOW });
+  assert.equal(unarmed.ok, true, "unarmed card probe ingests valid snapshot");
 }
 
 // A08: repeated snapshots produce no duplicate actions.
@@ -268,6 +354,7 @@ for (const [label, overrides] of [
   const deps = {
     fetchReport: async () => report(),
     isArmed: () => true,
+    getGeneration: () => 1,
     getDesk: () => desk,
     getSession: () => session,
     applyPlan: (plan: { positions: typeof desk.positions; pendings: typeof desk.positions; diff: { next: FollowSession } }) => {
@@ -298,6 +385,17 @@ for (const [label, overrides] of [
     validateFtmoFollowSnapshot(report({ snapshotComplete: false }), { nowMs: NOW }),
     { ok: false, reason: "snapshot_incomplete" }
   );
+}
+
+// Store arm/disarm transitions advance the follow epoch.
+{
+  const before = getFollowGeneration();
+  setFtmoFollowTerminal(true);
+  const armed = getFollowGeneration();
+  setFtmoFollowTerminal(false);
+  const disarmed = getFollowGeneration();
+  assert.ok(armed > before, "arm advances follow generation");
+  assert.ok(disarmed > armed, "disarm advances follow generation");
 }
 
 console.log("test_desk_ftmo_follow_lifecycle ok");

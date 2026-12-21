@@ -25,6 +25,7 @@ import {
   dropLiveDeskRow,
   flattenPosition,
   getDeskSnapshot,
+  getFollowGeneration,
   getFollowSession,
   getPersistError,
   getServerDeskSnapshot,
@@ -630,6 +631,7 @@ export function DeskProvider({ children }: { children: React.ReactNode }) {
           return response.json();
         },
         isArmed: () => getDeskSnapshot().ftmoFollowTerminal,
+        getGeneration: getFollowGeneration,
         getDesk: getDeskSnapshot,
         getSession: getFollowSession,
         applyPlan: (plan) => {

@@ -12,7 +12,8 @@ import {
   type FtmoLiveReport,
 } from "@/lib/ftmo/types";
 import { ACCOUNT_IDS } from "@/lib/seed";
-import { validateFtmoFollowSnapshot } from "@/lib/ftmo/snapshot";
+import { planFtmoProbeIngest } from "@/lib/ftmo/probe-ingest";
+import { getDeskSnapshot } from "@/lib/desk-store";
 
 let lastReport: FtmoLiveReport | null = null;
 
@@ -41,11 +42,14 @@ export function FtmoLiveProbe() {
       lastReport = next;
       setReport(next);
       applyToDesk(next, updateAccount);
-      const snapshot = validateFtmoFollowSnapshot(next);
-      if (snapshot.ok) {
-        rememberFtmoBridge(snapshot.positions, snapshot.pendings);
-        ingestBridgePendings(ACCOUNT_IDS.ftmo, "ftmo", snapshot.pendings);
-        ingestBridgePositions(ACCOUNT_IDS.ftmo, "ftmo", snapshot.positions);
+      const ingest = planFtmoProbeIngest({
+        report: next,
+        followArmed: getDeskSnapshot().ftmoFollowTerminal,
+      });
+      if (ingest.ok) {
+        rememberFtmoBridge(ingest.positions, ingest.pendings);
+        ingestBridgePendings(ACCOUNT_IDS.ftmo, "ftmo", ingest.pendings);
+        ingestBridgePositions(ACCOUNT_IDS.ftmo, "ftmo", ingest.positions);
       }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Probe failed.");

@@ -60,6 +60,8 @@ export function planFtmoFollowPoll(input: {
 export interface FtmoFollowRuntimeDeps {
   fetchReport: () => Promise<unknown>;
   isArmed: () => boolean;
+  /** Arm/disarm epoch captured at poll start; any change invalidates the poll. */
+  getGeneration: () => number;
   getDesk: () => DeskState;
   getSession: () => FollowSession;
   applyPlan: (plan: FtmoFollowPlan) => void;
@@ -77,23 +79,26 @@ export async function runFtmoFollowPoll(
   deps: FtmoFollowRuntimeDeps
 ): Promise<FtmoFollowRunResult> {
   if (!deps.isArmed()) return { status: "disarmed" };
+  const generation = deps.getGeneration();
+  const isCurrentSession = () => deps.isArmed() && deps.getGeneration() === generation;
   let report: unknown;
   try {
     report = await deps.fetchReport();
   } catch {
     return { status: "suspended", reason: "probe_failed" };
   }
-  if (!deps.isArmed()) return { status: "disarmed" };
+  if (!isCurrentSession()) return { status: "disarmed" };
   const planned = planFtmoFollowPoll({
     report,
-    armed: deps.isArmed(),
+    armed: true,
     desk: deps.getDesk(),
     session: deps.getSession(),
     nowMs: deps.nowMs?.(),
   });
   if (!planned.ok) return { status: "suspended", reason: planned.reason };
-  if (!deps.isArmed()) return { status: "disarmed" };
+  if (!isCurrentSession()) return { status: "disarmed" };
   deps.applyPlan(planned.plan);
-  await deps.executeActions(planned.plan, deps.isArmed);
+  if (!isCurrentSession()) return { status: "disarmed" };
+  await deps.executeActions(planned.plan, isCurrentSession);
   return { status: "ok", actions: planned.plan.diff.actions.length };
 }

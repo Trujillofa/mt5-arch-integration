@@ -41,6 +41,7 @@ let clientReleased = false;
 const listeners = new Set<() => void>();
 
 let followSession: FollowSession = createFollowSession();
+let followGeneration = 0;
 const followSlaveCatchup = new Set<string>();
 let lastFtmoPositions: BridgeOpenPosition[] = [];
 let lastFtmoPendings: BridgePendingOrder[] = [];
@@ -239,6 +240,15 @@ export function getFollowSession(): FollowSession {
   return followSession;
 }
 
+/** Monotonic arm/disarm epoch used to invalidate in-flight follow polls. */
+export function getFollowGeneration(): number {
+  return followGeneration;
+}
+
+function bumpFollowGeneration() {
+  followGeneration += 1;
+}
+
 export function setFollowSession(next: FollowSession) {
   followSession = next;
 }
@@ -254,12 +264,14 @@ export function markFollowSlaveCatchup(groupId: string) {
 }
 
 export function clearFollowSession() {
+  bumpFollowGeneration();
   followSession = createFollowSession();
   followSlaveCatchup.clear();
 }
 
 export function setFtmoFollowTerminal(enabled: boolean) {
   patchDesk((current) => {
+    bumpFollowGeneration();
     followSession = enabled
       ? reconstructFollowSession(current.positions)
       : createFollowSession();
@@ -391,6 +403,7 @@ export function applyPositionModify(
 export function resetDemo() {
   clearDesk();
   persistError = null;
+  bumpFollowGeneration();
   followSession = createFollowSession();
   followSlaveCatchup.clear();
   persist(applyQuoteMarks(seedDesk()));
