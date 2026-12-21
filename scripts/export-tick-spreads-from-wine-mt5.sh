@@ -10,6 +10,8 @@ export_wine_env
 require_cmd wine
 require_cmd python3
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=lib_exporter.sh
+source "$SCRIPT_DIR/lib_exporter.sh"
 
 SYMBOLS="${SYMBOLS:-AUDUSD,EURGBP,EURJPY,EURUSD,GBPJPY,GBPUSD,NZDJPY,NZDUSD,USDCAD,USDCHF,USDJPY,XAUUSD}"
 DAYS="${DAYS:-60}"
@@ -42,6 +44,10 @@ T64="$(find_terminal64)"
 MT5_DIR="$(dirname "$T64")"
 [[ -f "$MT5_DIR/MetaEditor64.exe" ]] || die "MetaEditor64.exe missing in $MT5_DIR"
 
+exporter_acquire_lock "$WINEPREFIX"
+exporter_prepare_prefix "$WINEPREFIX"
+PRE_EXPORT_PIDS="$(exporter_snapshot_pids "$WINEPREFIX")"
+
 mkdir -p "$MT5_DIR/MQL5/Scripts" "$MT5_DIR/MQL5/Include" "$MT5_DIR/MQL5/Presets" "$MT5_DIR/MQL5/Files/mt5_arch/costs"
 cp -f "$REPO_ROOT/mql5/Include/FxSymbolRegistry.mqh" "$MT5_DIR/MQL5/Include/"
 cp -f "$REPO_ROOT/mql5/Scripts/ExportTickSpreads.mq5" "$MT5_DIR/MQL5/Scripts/"
@@ -49,48 +55,6 @@ ME="$MT5_DIR/MetaEditor64.exe"
 info "Compiling ExportTickSpreads.mq5..."
 ( cd "$MT5_DIR/MQL5/Scripts" && wine "$ME" /compile:"ExportTickSpreads.mq5" /log >/dev/null 2>&1 || true )
 [[ -f "$MT5_DIR/MQL5/Scripts/ExportTickSpreads.ex5" ]] || die "compile failed — open MetaEditor log"
-
-kill_prefix_terminals() {
-  python3 - <<'PY'
-import os, signal, time
-from pathlib import Path
-
-want = Path(os.environ["WINEPREFIX"]).resolve()
-pids = []
-for p in Path("/proc").iterdir():
-    if not p.name.isdigit():
-        continue
-    try:
-        cmd = (p / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace")
-        if "terminal64" not in cmd:
-            continue
-        env = (p / "environ").read_bytes().split(b"\x00")
-        wp = ""
-        for e in env:
-            if e.startswith(b"WINEPREFIX="):
-                wp = e.decode("utf-8", "replace").split("=", 1)[1]
-                break
-        if not wp:
-            continue
-        if Path(wp).expanduser().resolve() != want:
-            continue
-        pids.append(int(p.name))
-    except (OSError, PermissionError, ValueError):
-        continue
-for sig in (signal.SIGTERM, signal.SIGKILL):
-    for pid in pids:
-        try:
-            os.kill(pid, sig)
-            print(f"sent {sig.name} to prefix terminal pid={pid}")
-        except ProcessLookupError:
-            pass
-    if sig == signal.SIGTERM and pids:
-        time.sleep(2)
-print(f"prefix_terminal_pids={pids}")
-PY
-}
-info "Stopping terminal64 only in this WINEPREFIX..."
-kill_prefix_terminals
 
 LOGIN=$(python3 - "$MT5_DIR/Config/common.ini" <<'PY'
 import sys
@@ -200,6 +164,7 @@ timeout "$TIMEOUT_S" wine ./terminal64.exe /portable /config:export_ticks.ini
 rc=$?
 set -e
 info "wine exit_code=$rc"
+exporter_cleanup_own_terminals "$WINEPREFIX" "$PRE_EXPORT_PIDS" "export_ticks.ini" || true
 EXPORT_MARK_END="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 python3 - "$OUT_DIR" "$REPO_ROOT" "$RUN_ID" "$LOGIN" "$SERVER" "$BROKER" "$WINEPREFIX" "$MT5_DIR" "$PRE_EXPORT_EPOCH" "$rc" "$EXPORT_MARK_START" "$EXPORT_MARK_END" <<'PY'
@@ -227,6 +192,20 @@ else:
         errs.append(f"completion_json_error:{exc}")
 
 if complete:
+    if complete.get("schema_version") != 1:
+        errs.append("schema_version_mismatch")
+    if complete.get("exporter_version") != "1.0.0":
+        errs.append("exporter_version_mismatch")
+    if complete.get("clock_rule") != "America/New_York+7h":
+        errs.append("clock_rule_mismatch")
+    if complete.get("clock_rule_version") != 1:
+        errs.append("clock_rule_version_mismatch")
+    if complete.get("copy_errors") not in (0, None):
+        errs.append("complete_copy_errors")
+    if complete.get("failed_days") not in (0, None):
+        errs.append("complete_failed_days")
+    if complete.get("weekday_zero_days") not in (0, None):
+        errs.append("complete_weekday_zero_days")
     if not complete.get("ok"):
         errs.append("complete_ok_false")
     if not complete.get("terminal_connected"):
@@ -270,6 +249,51 @@ else:
     sha = hashlib.sha256(csv_path.read_bytes()).hexdigest()
     if complete.get("csv_sha256") != sha:
         errs.append("csv_sha256_mismatch")
+    try:
+        csv_lines = csv_path.read_text(encoding="utf-8-sig").splitlines()
+    except UnicodeDecodeError as exc:
+        errs.append(f"csv_utf8_error:{exc}")
+        csv_lines = []
+    if csv_lines:
+        expected_header = (
+            "symbol,broker_symbol,weekday,utc_hour,tick_count,mean_bid,"
+            "mean_spread_points,median_spread_points,p90_spread_points,"
+            "mean_spread_pips,median_spread_pips,p90_spread_pips,digits,point,contract_size"
+        )
+        if csv_lines[0] != expected_header:
+            errs.append(f"csv_header_mismatch:{csv_lines[0]!r}")
+        data_rows = sum(1 for line in csv_lines[1:] if line.strip())
+        if isinstance(complete.get("rows"), int) and data_rows != complete["rows"]:
+            errs.append(f"csv_row_count_mismatch:{data_rows}!={complete['rows']}")
+    else:
+        errs.append("csv_empty")
+
+hist_name = complete.get("hist_file") if complete else ""
+hist_path = out / Path(hist_name).name if hist_name else None
+if hist_path is None or not hist_path.is_file():
+    errs.append("missing_hist_csv")
+elif int(hist_path.stat().st_mtime) < pre:
+    errs.append("stale_hist_csv")
+else:
+    hist_sha = hashlib.sha256(hist_path.read_bytes()).hexdigest()
+    if complete.get("hist_sha256") != hist_sha:
+        errs.append("hist_sha256_mismatch")
+    try:
+        hist_lines = hist_path.read_text(encoding="utf-8-sig").splitlines()
+    except UnicodeDecodeError as exc:
+        errs.append(f"hist_utf8_error:{exc}")
+        hist_lines = []
+    if hist_lines:
+        expected_hist_header = (
+            "symbol,broker_symbol,weekday,utc_hour,spread_bin_points,spread_bin_pips,count"
+        )
+        if hist_lines[0] != expected_hist_header:
+            errs.append(f"hist_header_mismatch:{hist_lines[0]!r}")
+        hist_data_rows = sum(1 for line in hist_lines[1:] if line.strip())
+        if isinstance(complete.get("hist_rows"), int) and hist_data_rows != complete["hist_rows"]:
+            errs.append(f"hist_row_count_mismatch:{hist_data_rows}!={complete['hist_rows']}")
+    else:
+        errs.append("hist_empty")
 
 if errs:
     print("EXPORT_FAIL:", "; ".join(errs), file=sys.stderr)
@@ -278,10 +302,20 @@ if errs:
 dest_dir = repo / "results" / "broker_costs" / "exports" / broker
 dest_dir.mkdir(parents=True, exist_ok=True)
 dest_csv = dest_dir / csv_path.name
-dest_csv.write_bytes(csv_path.read_bytes())
+tmp_csv = dest_csv.with_name(f".{dest_csv.name}.{run_id}.tmp")
+tmp_csv.write_bytes(csv_path.read_bytes())
+tmp_csv.replace(dest_csv)
+dest_hist = dest_dir / hist_path.name
+tmp_hist = dest_hist.with_name(f".{dest_hist.name}.{run_id}.tmp")
+tmp_hist.write_bytes(hist_path.read_bytes())
+tmp_hist.replace(dest_hist)
 manifest = dict(complete)
+manifest.pop("shell_login", None)
+manifest.pop("account_login", None)
 manifest.update({
-    "shell_login": int(login) if str(login).isdigit() else login,
+    "schema_version": 1,
+    "exporter_version": "1.0.0",
+    "shell_login_redacted": True,
     "shell_server": server,
     "wineprefix": wineprefix,
     "mt5_dir": mt5_dir,
@@ -290,6 +324,8 @@ manifest.update({
     "export_finished_utc": finished,
     "csv_path": str(csv_path),
     "csv_copy": str(dest_csv),
+    "hist_path": str(hist_path),
+    "hist_copy": str(dest_hist),
 })
 dest_manifest = dest_dir / "tick_spreads_complete.json"
 if dest_manifest.exists():
@@ -297,7 +333,9 @@ if dest_manifest.exists():
     archive.mkdir(exist_ok=True)
     old = archive / f"tick_spreads_complete_{run_id}.json"
     old.write_bytes(dest_manifest.read_bytes())
-dest_manifest.write_text(json.dumps(manifest, indent=2) + "\n")
+tmp_manifest = dest_manifest.with_name(f".{dest_manifest.name}.{run_id}.tmp")
+tmp_manifest.write_text(json.dumps(manifest, indent=2) + "\n")
+tmp_manifest.replace(dest_manifest)
 print(json.dumps({
     "ok": True,
     "broker": broker,
