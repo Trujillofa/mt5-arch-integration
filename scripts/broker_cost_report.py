@@ -49,6 +49,9 @@ GENERATION_OWNER_FILENAME = ".generation-owner.json"
 GENERATION_PREFIX = "gen-"
 STAGING_PREFIX = ".staging-"
 RETIRED_DIRNAME = ".retired"
+RETIREMENT_RECORD_PREFIX = ".retirement-"
+RETIREMENT_RECORD_SUFFIX = ".json"
+RETIRED_ENTRY_PREFIX = "retired-"
 
 REQUIRED_COLUMNS: tuple[str, ...] = (
     "symbol",
@@ -838,8 +841,66 @@ def _retired_area(generations: Path) -> Path:
     return retired
 
 
-def _is_managed_generation_name(name: str) -> bool:
-    return name.startswith(GENERATION_PREFIX) or name.startswith(STAGING_PREFIX)
+def _retirement_record_path(retired_root: Path, retirement_id: str) -> Path:
+    return retired_root / f"{RETIREMENT_RECORD_PREFIX}{retirement_id}{RETIREMENT_RECORD_SUFFIX}"
+
+
+def _retired_entry_name(retirement_id: str) -> str:
+    return f"{RETIRED_ENTRY_PREFIX}{retirement_id}"
+
+
+def _write_retirement_record(
+    retired_root: Path, retirement_id: str, source_generation: str, created_at: str
+) -> Path:
+    """Durably record ownership outside the directory that will be deleted."""
+    record_path = _retirement_record_path(retired_root, retirement_id)
+    tmp_path = retired_root / f".{record_path.name}.tmp-{uuid.uuid4().hex[:8]}"
+    record = {
+        "owner": GENERATION_OWNER,
+        "schema_version": GENERATION_SCHEMA_VERSION,
+        "retirement_id": retirement_id,
+        "retired_name": _retired_entry_name(retirement_id),
+        "source_generation": source_generation,
+        "created_utc": created_at,
+    }
+    with open(tmp_path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, indent=2, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp_path, record_path)
+    return record_path
+
+
+def _read_retirement_record(path: Path) -> dict[str, Any] | None:
+    """Return a valid retirement record; name prefixes alone are never evidence."""
+    if path.is_symlink() or not path.is_file():
+        return None
+    name = path.name
+    if not name.startswith(RETIREMENT_RECORD_PREFIX) or not name.endswith(RETIREMENT_RECORD_SUFFIX):
+        return None
+    retirement_id = name[len(RETIREMENT_RECORD_PREFIX) : -len(RETIREMENT_RECORD_SUFFIX)]
+    if len(retirement_id) != 32 or any(c not in "0123456789abcdef" for c in retirement_id):
+        return None
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    if record.get("owner") != GENERATION_OWNER:
+        return None
+    if record.get("schema_version") != GENERATION_SCHEMA_VERSION:
+        return None
+    if record.get("retirement_id") != retirement_id:
+        return None
+    if record.get("retired_name") != _retired_entry_name(retirement_id):
+        return None
+    source = record.get("source_generation")
+    if not isinstance(source, str) or "/" in source or "\\" in source or source in (".", ".."):
+        return None
+    if not (source.startswith(GENERATION_PREFIX) or source.startswith(STAGING_PREFIX)):
+        return None
+    return record
 
 
 def _delete_retired_entry(path: Path) -> None:
@@ -860,33 +921,62 @@ def _delete_retired_entry(path: Path) -> None:
 
 
 def _recover_retired_entries(generations: Path) -> None:
-    """Finish interrupted retirements; preserve unrelated files in the retired area."""
+    """Finish interrupted retirements using durable records; preserve unowned entries."""
     retired = generations / RETIRED_DIRNAME
     if not retired.exists() and not retired.is_symlink():
         return
     if retired.is_symlink() or not retired.is_dir():
         raise CostReportError(f"unmanaged or symlinked retired directory: {retired}")
+    current = generations / "current"
+    current_target: str | None = None
+    if current.is_symlink():
+        try:
+            current_target = os.readlink(current)
+        except OSError as exc:
+            raise CostReportError(f"unreadable current pointer: {current}") from exc
     for child in sorted(retired.iterdir(), key=lambda p: p.name):
-        if not _is_managed_generation_name(child.name):
+        record = _read_retirement_record(child)
+        if record is None:
+            # Unrelated files/directories/symlinks are preserved, even when
+            # their names happen to look like generations or retirement entries.
             continue
-        if child.is_symlink() or not child.is_dir():
-            raise CostReportError(f"unmanaged or symlinked retired entry: {child}")
-        _delete_retired_entry(child)
+        retired_path = retired / str(record["retired_name"])
+        source = generations / str(record["source_generation"])
+        if retired_path.exists() or retired_path.is_symlink():
+            if retired_path.is_symlink() or not retired_path.is_dir():
+                raise CostReportError(f"unmanaged or symlinked retired entry: {retired_path}")
+            _delete_retired_entry(retired_path)
+        elif source.exists() or source.is_symlink():
+            if current_target == source.name:
+                raise CostReportError(f"refusing to retire current generation: {source}")
+            staging = source.name.startswith(STAGING_PREFIX)
+            if source.is_symlink() or _read_owned_generation(source, staging=staging) is None:
+                raise CostReportError(f"unmanaged or symlinked generation directory: {source}")
+            os.rename(source, retired_path)
+            _delete_retired_entry(retired_path)
+        child.unlink()
 
 
 def _remove_owned_generation(path: Path, *, staging: bool = False) -> None:
     """Atomically retire an owned generation/staging tree, then delete it.
 
-    Renaming into the managed retirement area first means an interruption while
-    deleting the tree can never leave an unowned ``gen-*``/``.staging-*`` entry
-    that blocks the next publication.
+    A durable record outside the tree is written before the atomic rename, so
+    recovery never relies on directory names and never deletes unowned data.
     """
     if _read_owned_generation(path, staging=staging) is None:
         raise CostReportError(f"refusing to delete unmanaged generation directory: {path}")
     retired_root = _retired_area(path.parent)
-    retired_path = retired_root / f"{path.name}.retired-{uuid.uuid4().hex[:12]}"
+    retirement_id = uuid.uuid4().hex
+    record_path = _write_retirement_record(
+        retired_root,
+        retirement_id,
+        path.name,
+        datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    retired_path = retired_root / _retired_entry_name(retirement_id)
     os.rename(path, retired_path)
     _delete_retired_entry(retired_path)
+    record_path.unlink()
 
 
 def _cleanup_owned_generations(generations: Path, keep: set[str]) -> None:

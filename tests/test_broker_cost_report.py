@@ -679,14 +679,24 @@ def test_r09_interrupted_cleanup_after_marker_deletion_recovers(
         bcr.write_reports(exports, out, clock_rules_path=rules)
     retired_root = generations / bcr.RETIRED_DIRNAME
     assert any(p.is_dir() for p in retired_root.iterdir()), "retired tree retained after crash"
+    assert any(p.name.startswith(bcr.RETIREMENT_RECORD_PREFIX) for p in retired_root.iterdir()), (
+        "durable retirement record retained after crash"
+    )
     # The last complete generation is still published.
     json.loads((out / "vantage.json").read_text(encoding="utf-8"))
 
+    unowned = retired_root / "gen-operator"
+    unowned.mkdir()
+    (unowned / "notes.txt").write_text("keep\n", encoding="utf-8")
     monkeypatch.setattr(bcr, "_delete_retired_entry", real_delete)
     # The very next publication must recover rather than reject the leftover.
     bcr.write_reports(exports, out, clock_rules_path=rules)
+    assert (unowned / "notes.txt").read_text(encoding="utf-8") == "keep\n"
+    assert not any(
+        p.name.startswith(bcr.RETIREMENT_RECORD_PREFIX) for p in retired_root.iterdir()
+    ), "retirement record removed after recovery"
     for p in retired_root.iterdir():
-        if p.name.startswith(bcr.GENERATION_PREFIX):
+        if p.name.startswith(bcr.RETIRED_ENTRY_PREFIX):
             assert not p.exists()
     remaining = [
         p
@@ -716,3 +726,65 @@ def test_r10_unmanaged_empty_generation_directory_preserved_and_rejected(
     )
     assert empty_operator_dir.is_dir(), "unmanaged empty generation directory must be preserved"
     assert not (out / "vantage.json").exists()
+
+
+def test_r17_unowned_retirement_entries_survive_publication(tmp_path: Path) -> None:
+    exports = tmp_path / "exports"
+    _write_export(exports)
+    rules = _write_clock_rules(tmp_path)
+    out = tmp_path / "out"
+    bcr.write_reports(exports, out, clock_rules_path=rules)
+    retired = out / ".generations" / bcr.RETIRED_DIRNAME
+    retired.mkdir(parents=True, exist_ok=True)
+
+    unowned_dir = retired / "gen-operator"
+    unowned_dir.mkdir()
+    (unowned_dir / "notes.txt").write_text("keep\n", encoding="utf-8")
+    fake_retired = retired / (bcr.RETIRED_ENTRY_PREFIX + "a" * 32)
+    fake_retired.mkdir()
+    (fake_retired / "notes.txt").write_text("keep too\n", encoding="utf-8")
+    bad_record = retired / (bcr.RETIREMENT_RECORD_PREFIX + "b" * 32 + bcr.RETIREMENT_RECORD_SUFFIX)
+    bad_record.write_text('{"owner": "someone-else"}\n', encoding="utf-8")
+
+    bcr.write_reports(exports, out, clock_rules_path=rules)
+    assert (unowned_dir / "notes.txt").read_text(encoding="utf-8") == "keep\n"
+    assert (fake_retired / "notes.txt").read_text(encoding="utf-8") == "keep too\n"
+    assert bad_record.is_file(), "invalid retirement record is preserved, not trusted"
+
+
+def test_r18_interrupted_retirement_recovers_from_durable_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exports = tmp_path / "exports"
+    _write_export(exports)
+    rules = _write_clock_rules(tmp_path)
+    out = tmp_path / "out"
+    bcr.write_reports(exports, out, clock_rules_path=rules)
+    generations = out / ".generations"
+    old_gen = next(
+        p for p in generations.iterdir() if p.name.startswith(bcr.GENERATION_PREFIX) and p.is_dir()
+    )
+
+    real_rename = bcr.os.rename
+
+    def crash_before_rename(src: Path, dst: Path) -> None:
+        if Path(src) == old_gen:
+            raise OSError("simulated crash after retirement record, before rename")
+        real_rename(src, dst)
+
+    monkeypatch.setattr(bcr.os, "rename", crash_before_rename)
+    with pytest.raises(OSError, match="simulated crash after retirement record"):
+        bcr.write_reports(exports, out, clock_rules_path=rules)
+    retired = generations / bcr.RETIRED_DIRNAME
+    assert old_gen.is_dir(), "source generation still present after crash"
+    assert any(p.name.startswith(bcr.RETIREMENT_RECORD_PREFIX) for p in retired.iterdir()), (
+        "durable retirement record exists"
+    )
+
+    monkeypatch.setattr(bcr.os, "rename", real_rename)
+    bcr.write_reports(exports, out, clock_rules_path=rules)
+    assert not old_gen.exists(), "owned obsolete generation retired after recovery"
+    assert not any(p.name.startswith(bcr.RETIREMENT_RECORD_PREFIX) for p in retired.iterdir()), (
+        "retirement record consumed"
+    )
+    json.loads((out / "vantage.json").read_text(encoding="utf-8"))
