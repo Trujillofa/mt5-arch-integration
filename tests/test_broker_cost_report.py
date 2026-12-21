@@ -39,25 +39,27 @@ DEFAULT_HIST = [
 
 
 def _write_clock_rules(
-    tmp_path: Path, *, status: str = "verified", evidence: str | None = "fixture-evidence"
+    tmp_path: Path,
+    *,
+    status: str = "verified",
+    evidence: str | None = "fixture-evidence",
+    base_tz: str = "America/New_York",
+    offset_hours: int = 7,
+    rule_version: int = 1,
+    broker: str | None = None,
 ) -> Path:
     path = tmp_path / "broker_install_dirs.json"
+    rule = {
+        "base_tz": base_tz,
+        "offset_hours": offset_hours,
+        "status": status,
+        "evidence": evidence,
+        "rule_version": rule_version,
+    }
+    if broker is not None:
+        rule["broker"] = broker
     path.write_text(
-        json.dumps(
-            {
-                "_server_tz_rules": {
-                    "vantage": {
-                        "server_tz_rule": {
-                            "base_tz": "America/New_York",
-                            "offset_hours": 7,
-                            "status": status,
-                            "evidence": evidence,
-                            "rule_version": 1,
-                        }
-                    }
-                }
-            }
-        ),
+        json.dumps({"_server_tz_rules": {"vantage": {"server_tz_rule": rule}}}),
         encoding="utf-8",
     )
     return path
@@ -407,3 +409,102 @@ def test_invalid_daily_coverage_rejected(tmp_path: Path) -> None:
     )
     with pytest.raises(bcr.CostReportError, match="daily_coverage bad status"):
         bcr.compute_broker_costs(broker_dir, clock_rules_path=_write_clock_rules(tmp_path))
+
+
+# A09-A14 acceptance regressions.
+def test_a09_report_generation_preserves_unrelated_output_files(tmp_path: Path) -> None:
+    exports = tmp_path / "exports"
+    out = tmp_path / "out"
+    out.mkdir()
+    notes = out / "operator-notes.txt"
+    notes.write_text("keep me\n", encoding="utf-8")
+    nested = out / "operator-dir"
+    nested.mkdir()
+    (nested / "keep.txt").write_text("nested\n", encoding="utf-8")
+    _write_export(exports)
+    rules = _write_clock_rules(tmp_path)
+    assert bcr.main(
+        ["--exports-dir", str(exports), "--out-dir", str(out), "--clock-rules", str(rules)]
+    ) == 0
+    assert notes.read_text(encoding="utf-8") == "keep me\n"
+    assert (nested / "keep.txt").read_text(encoding="utf-8") == "nested\n"
+    assert (out / "vantage.json").is_symlink()
+    assert (out / "vantage.json").read_text(encoding="utf-8")
+
+
+def test_a10_overlapping_input_and_output_dirs_rejected(tmp_path: Path) -> None:
+    exports = tmp_path / "exports"
+    _write_export(exports)
+    rules = _write_clock_rules(tmp_path)
+    before = sorted(p.relative_to(exports).as_posix() for p in exports.rglob("*"))
+    for out in (exports, exports / "nested-out", tmp_path):
+        code = bcr.main(
+            ["--exports-dir", str(exports), "--out-dir", str(out), "--clock-rules", str(rules)]
+        )
+        assert code == 1, out
+    after = sorted(p.relative_to(exports).as_posix() for p in exports.rglob("*"))
+    assert before == after
+    assert (exports / "vantage" / "tick_spreads_complete.json").is_file()
+
+
+def test_a11_interrupted_publication_preserves_last_complete_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exports = tmp_path / "exports"
+    out = tmp_path / "out"
+    rules = _write_clock_rules(tmp_path)
+    _write_export(exports)
+    assert bcr.main(
+        ["--exports-dir", str(exports), "--out-dir", str(out), "--clock-rules", str(rules)]
+    ) == 0
+    old_json = (out / "vantage.json").read_text(encoding="utf-8")
+    old_summary = (out / "summary.md").read_text(encoding="utf-8")
+
+    _write_export(exports, commission=3.5, source="deals")
+    def fail_swap(generations: Path, generation_name: str) -> None:
+        raise OSError("simulated crash before pointer swap")
+    monkeypatch.setattr(bcr, "_swap_current_pointer", fail_swap)
+    with pytest.raises(OSError, match="simulated crash"):
+        bcr.write_reports(exports, out, clock_rules_path=rules)
+    assert (out / "vantage.json").read_text(encoding="utf-8") == old_json
+    assert (out / "summary.md").read_text(encoding="utf-8") == old_summary
+    assert not list((out / ".generations").glob(".staging-*"))
+    # Pointer still targets the previous complete generation.
+    assert (out / ".generations" / "current").is_symlink()
+    assert (out / ".generations" / "current" / "vantage.json").read_text(encoding="utf-8") == old_json
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "reason"),
+    [
+        ({"base_tz": "Asia/Tokyo"}, "clock_rule_mismatch"),
+        ({"evidence": None}, "clock_evidence_missing"),
+        ({"rule_version": 2}, "clock_version_mismatch"),
+        ({"broker": "other-broker"}, "clock_broker_mismatch"),
+        ({"base_tz": "Not/A_Zone"}, "clock_invalid_timezone"),
+        ({"offset_hours": 8}, "clock_rule_mismatch"),
+    ],
+)
+def test_a12_a14_contradictory_clock_config_blocks_actionable(
+    tmp_path: Path, kwargs: dict, reason: str
+) -> None:
+    broker_dir = _write_export(tmp_path / "exports")
+    rules = _write_clock_rules(tmp_path, **kwargs)
+    payload, extra = bcr.compute_broker_costs(broker_dir, clock_rules_path=rules)
+    assert payload["_meta"]["actionable"] is False
+    assert payload["_meta"]["diagnostic_reason"] == reason
+    assert extra["actionable"] is False
+    assert "EURUSD" not in payload
+
+
+def test_a13_verified_clock_requires_evidence_and_manifest_match(tmp_path: Path) -> None:
+    exports = tmp_path / "exports"
+    _write_export(exports)
+    rules = _write_clock_rules(tmp_path, evidence="")
+    out = tmp_path / "out"
+    assert bcr.main(
+        ["--exports-dir", str(exports), "--out-dir", str(out), "--clock-rules", str(rules)]
+    ) == 0
+    assert not (out / "vantage.json").exists()
+    diagnostic = json.loads((out / "vantage.diagnostic.json").read_text())
+    assert diagnostic["_meta"]["diagnostic_reason"] == "clock_evidence_missing"

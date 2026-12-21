@@ -18,10 +18,12 @@ no MT5 connection, no orders.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import hashlib
 import json
 import math
+import os
 import shutil
 import sys
 import tempfile
@@ -30,6 +32,7 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_EXPORTS_DIR = REPO_ROOT / "results" / "broker_costs" / "exports"
@@ -435,27 +438,92 @@ def pip_value_usd_per_lot(
     raise CostReportError(f"{symbol}: unsupported quote currency {quote!r}")
 
 
-def _load_clock_rule_status(broker: str, rules_path: Path | None = None) -> dict[str, Any]:
-    """Load shared clock-rule evidence status from broker_install_dirs.json."""
+def _format_clock_rule(base_tz: str, offset_hours: int) -> str:
+    return f"{base_tz}{offset_hours:+d}h"
+
+
+def _load_clock_rule_status(
+    broker: str,
+    manifest: dict[str, Any] | None = None,
+    rules_path: Path | None = None,
+) -> dict[str, Any]:
+    """Load and validate shared clock-rule evidence against the export manifest."""
     loc = rules_path or (REPO_ROOT / "config" / "broker_install_dirs.json")
+    unknown = {
+        "status": "unknown",
+        "evidence": None,
+        "version": None,
+        "reason": "clock_unknown",
+    }
     try:
         data = json.loads(loc.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return {"status": "unknown", "evidence": None, "version": None}
+        return unknown
     rules = data.get("_server_tz_rules") if isinstance(data, dict) else None
     if not isinstance(rules, dict):
-        return {"status": "unknown", "evidence": None, "version": None}
+        return unknown
     raw = rules.get(broker.lower()) or rules.get(broker)
     if not isinstance(raw, dict):
-        return {"status": "unknown", "evidence": None, "version": None}
+        return unknown
     rule = raw.get("server_tz_rule") if isinstance(raw.get("server_tz_rule"), dict) else raw
     status = rule.get("status", "unverified")
     if status not in ("verified", "unverified", "contradictory"):
         status = "unknown"
     evidence = rule.get("evidence") or rule.get("evidence_id")
+    if not isinstance(evidence, str) or not evidence.strip():
+        evidence = None
     version = rule.get("rule_version", 1)
-    return {"status": status, "evidence": evidence, "version": version}
-
+    result = {
+        "status": status,
+        "evidence": evidence,
+        "version": version if isinstance(version, int) and not isinstance(version, bool) else None,
+        "reason": None,
+    }
+    if status != "verified":
+        return result
+    if manifest is None:
+        result["reason"] = "clock_manifest_missing"
+        return result
+    rule_broker = rule.get("broker") or rule.get("broker_id")
+    if rule_broker is not None and str(rule_broker).strip().lower() != broker.lower():
+        result["reason"] = "clock_broker_mismatch"
+        return result
+    if not isinstance(evidence, str) or not evidence.strip():
+        result["reason"] = "clock_evidence_missing"
+        return result
+    base_tz = rule.get("base_tz")
+    offset_hours = rule.get("offset_hours")
+    if not isinstance(base_tz, str) or not base_tz.strip():
+        result["reason"] = "clock_invalid_timezone"
+        return result
+    try:
+        ZoneInfo(base_tz)
+    except (ZoneInfoNotFoundError, ValueError):
+        result["reason"] = "clock_invalid_timezone"
+        return result
+    if (
+        isinstance(offset_hours, bool)
+        or not isinstance(offset_hours, int)
+        or offset_hours < -14
+        or offset_hours > 14
+    ):
+        result["reason"] = "clock_invalid_offset"
+        return result
+    expected_rule = _format_clock_rule(base_tz, offset_hours)
+    if manifest.get("clock_rule") != expected_rule:
+        result["reason"] = "clock_rule_mismatch"
+        return result
+    manifest_version = manifest.get("clock_rule_version")
+    if (
+        isinstance(manifest_version, bool)
+        or not isinstance(manifest_version, int)
+        or not isinstance(version, int)
+        or isinstance(version, bool)
+        or version != manifest_version
+    ):
+        result["reason"] = "clock_version_mismatch"
+        return result
+    return result
 
 def _resolve_commission(
     manifest: dict[str, Any], broker_dir: Path
@@ -519,9 +587,9 @@ def compute_broker_costs(
     commission_usd, commission_source, commission_status, commission_basis, multiplier = (
         _resolve_commission(manifest, broker_dir)
     )
-    clock = _load_clock_rule_status(broker, clock_rules_path)
+    clock = _load_clock_rule_status(broker, manifest, clock_rules_path)
     commission_actionable = commission_usd is not None and multiplier is not None
-    clock_verified = clock["status"] == "verified"
+    clock_verified = clock["status"] == "verified" and clock.get("reason") is None
     actionable = commission_actionable and clock_verified
     diagnostic_reason: str | None = None
     if not commission_actionable:
@@ -529,7 +597,7 @@ def compute_broker_costs(
             "commission_unknown" if commission_status == "unknown" else "commission_basis_ambiguous"
         )
     elif not clock_verified:
-        diagnostic_reason = f"clock_{clock['status']}"
+        diagnostic_reason = clock.get("reason") or f"clock_{clock['status']}"
 
     payload: dict[str, Any] = {}
     spread_only: dict[str, float] = {}
@@ -623,6 +691,59 @@ def _fmt(value: float | None, digits: int = 3) -> str:
     return "—" if value is None else f"{value:.{digits}f}"
 
 
+def _resolved_path(path: Path) -> Path:
+    try:
+        return path.resolve(strict=False)
+    except OSError:
+        return path.absolute()
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    ra = _resolved_path(a)
+    rb = _resolved_path(b)
+    return ra == rb or ra in rb.parents or rb in ra.parents
+
+
+def _swap_current_pointer(generations: Path, generation_name: str) -> None:
+    """Atomically replace the current-generation symlink."""
+    tmp_link = generations / f".current-{uuid.uuid4().hex}"
+    tmp_link.symlink_to(generation_name)
+    try:
+        os.replace(tmp_link, generations / "current")
+    finally:
+        if tmp_link.is_symlink():
+            tmp_link.unlink()
+
+
+def _ensure_managed_link(out_dir: Path, name: str) -> bool:
+    """Create a managed top-level symlink; return True when newly created."""
+    link = out_dir / name
+    target = Path(".generations") / "current" / name
+    if link.is_symlink():
+        try:
+            if os.readlink(link) == str(target):
+                return False
+        except OSError:
+            pass
+        raise CostReportError(f"refusing to overwrite non-managed symlink: {link}")
+    if link.exists():
+        raise CostReportError(f"refusing to overwrite existing operator file: {link}")
+    link.symlink_to(target)
+    return True
+
+
+def _cleanup_stale_managed_links(out_dir: Path, keep: set[str]) -> None:
+    for child in out_dir.iterdir():
+        if child.name in keep or not child.is_symlink():
+            continue
+        try:
+            expected = str(Path(".generations") / "current" / child.name)
+            if os.readlink(child) == expected:
+                child.unlink()
+        except OSError:
+            continue
+
+
 def write_reports(
     exports_dir: Path,
     out_dir: Path,
@@ -632,6 +753,10 @@ def write_reports(
 ) -> list[Path]:
     if not exports_dir.is_dir():
         raise CostReportError(f"exports dir not found: {exports_dir}")
+    if _paths_overlap(exports_dir, out_dir):
+        raise CostReportError(
+            f"exports dir and output dir must not overlap: exports={exports_dir} out={out_dir}"
+        )
     broker_dirs = sorted(
         p
         for p in exports_dir.iterdir()
@@ -642,8 +767,12 @@ def write_reports(
     if out_dir.exists() and not out_dir.is_dir():
         raise CostReportError(f"output path exists and is not a directory: {out_dir}")
 
-    out_dir.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.staging-", dir=out_dir.parent))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    generations = out_dir / ".generations"
+    generations.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=generations))
+    generation_name = f"gen-{uuid.uuid4().hex}"
+    gen_dir = generations / generation_name
     written_names: list[str] = []
     try:
         summary_lines = [
@@ -660,6 +789,8 @@ def write_reports(
             )
             meta = payload["_meta"]
             broker = meta["broker"]
+            if "/" in broker or "\\" in broker or broker in (".", ".."):
+                raise CostReportError(f"invalid broker name {broker!r}")
             actionable = bool(meta.get("actionable"))
             filename = f"{broker}.json" if actionable else f"{broker}.diagnostic.json"
             (staging / filename).write_text(
@@ -698,23 +829,40 @@ def write_reports(
         (staging / "summary.md").write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
         written_names.append("summary.md")
 
-        backup: Path | None = None
-        if out_dir.exists():
-            backup = out_dir.parent / f".{out_dir.name}.backup-{uuid.uuid4().hex}"
-            out_dir.rename(backup)
+        staging.rename(gen_dir)
+        created_links: list[Path] = []
+        swapped = False
         try:
-            staging.rename(out_dir)
+            for name in written_names:
+                if _ensure_managed_link(out_dir, name):
+                    created_links.append(out_dir / name)
+            _swap_current_pointer(generations, generation_name)
+            swapped = True
         except Exception:
-            if backup is not None and backup.exists() and not out_dir.exists():
-                backup.rename(out_dir)
+            for link in created_links:
+                try:
+                    if link.is_symlink():
+                        link.unlink()
+                except OSError:
+                    pass
+            if not swapped:
+                shutil.rmtree(gen_dir, ignore_errors=True)
             raise
-        if backup is not None:
-            shutil.rmtree(backup, ignore_errors=True)
+
+        _cleanup_stale_managed_links(out_dir, set(written_names))
+        for child in list(generations.iterdir()):
+            if child.name in ("current", generation_name):
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                with contextlib.suppress(OSError):
+                    child.unlink()
     except Exception:
-        shutil.rmtree(staging, ignore_errors=True)
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
         raise
     return [out_dir / name for name in written_names]
-
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
