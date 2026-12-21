@@ -20,11 +20,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import csv
+import fcntl
 import hashlib
 import json
 import math
 import os
-import shutil
 import sys
 import tempfile
 import uuid
@@ -43,6 +43,11 @@ ENTRY_WINDOW_LABEL = "UTC 01-03, 08-10, 13-15"
 EXPECTED_SCHEMA_VERSION = 1
 EXPECTED_EXPORTER_VERSION = "1.0.0"
 EXPECTED_CLOCK_RULE = "America/New_York+7h"
+GENERATION_OWNER = "mt5_arch.broker_cost_report"
+GENERATION_SCHEMA_VERSION = 1
+GENERATION_OWNER_FILENAME = ".generation-owner.json"
+GENERATION_PREFIX = "gen-"
+STAGING_PREFIX = ".staging-"
 
 REQUIRED_COLUMNS: tuple[str, ...] = (
     "symbol",
@@ -715,6 +720,129 @@ def _swap_current_pointer(generations: Path, generation_name: str) -> None:
             tmp_link.unlink()
 
 
+@contextlib.contextmanager
+def _publication_lock(out_dir: Path):
+    """Serialize report publishers for one output directory."""
+    lock_path = out_dir / ".report-publication.lock"
+    if lock_path.is_symlink():
+        raise CostReportError(f"refusing symlinked publication lock: {lock_path}")
+    with open(lock_path, "a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _generation_metadata(generation_name: str, created_at: str) -> dict[str, Any]:
+    return {
+        "owner": GENERATION_OWNER,
+        "schema_version": GENERATION_SCHEMA_VERSION,
+        "generation": generation_name,
+        "created_utc": created_at,
+    }
+
+
+def _read_owned_generation(path: Path, *, staging: bool = False) -> dict[str, Any] | None:
+    """Return metadata only for a real directory carrying our ownership marker."""
+    if path.is_symlink() or not path.is_dir():
+        return None
+    metadata_path = path / GENERATION_OWNER_FILENAME
+    if metadata_path.is_symlink() or not metadata_path.is_file():
+        return None
+    try:
+        data = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("owner") != GENERATION_OWNER:
+        return None
+    if data.get("schema_version") != GENERATION_SCHEMA_VERSION:
+        return None
+    generation = data.get("generation")
+    if not isinstance(generation, str) or not generation.startswith(GENERATION_PREFIX):
+        return None
+    suffix = generation[len(GENERATION_PREFIX) :]
+    if not suffix or "/" in suffix or "\\" in suffix or suffix in (".", ".."):
+        return None
+    expected_name = f"{STAGING_PREFIX}{suffix}" if staging else generation
+    if path.name != expected_name:
+        return None
+    return data
+
+
+def _validate_generation_tree(generations: Path) -> None:
+    """Fail closed on unmanaged generation-like entries; preserve unrelated files."""
+    for child in sorted(generations.iterdir(), key=lambda p: p.name):
+        if child.name == "current":
+            if not child.is_symlink():
+                raise CostReportError(f"unmanaged current pointer: {child}")
+            try:
+                target = os.readlink(child)
+            except OSError as exc:
+                raise CostReportError(f"unreadable current pointer: {child}") from exc
+            if "/" in target or "\\" in target or not target.startswith(GENERATION_PREFIX):
+                raise CostReportError(f"current points to unmanaged target: {target!r}")
+            target_path = generations / target
+            if (target_path.exists() or target_path.is_symlink()) and _read_owned_generation(
+                target_path
+            ) is None:
+                raise CostReportError(f"current points to unmanaged generation: {target}")
+            continue
+        if child.name.startswith(GENERATION_PREFIX):
+            if child.is_symlink() or _read_owned_generation(child) is None:
+                raise CostReportError(f"unmanaged or symlinked generation directory: {child}")
+            continue
+        if child.name.startswith(STAGING_PREFIX):
+            if child.is_symlink() or _read_owned_generation(child, staging=True) is None:
+                raise CostReportError(f"unmanaged or symlinked staging directory: {child}")
+            continue
+        # Unrelated operator files/directories/symlinks are preserved.
+
+
+def _remove_tree_no_follow(root: Path) -> None:
+    for child in sorted(root.iterdir(), key=lambda p: p.name):
+        if child.is_symlink() or not child.is_dir():
+            child.unlink()
+        else:
+            _remove_tree_no_follow(child)
+            child.rmdir()
+    root.rmdir()
+
+
+def _remove_owned_generation(path: Path, *, staging: bool = False) -> None:
+    """Delete an owned generation/staging tree, metadata last for crash recovery."""
+    if _read_owned_generation(path, staging=staging) is None:
+        raise CostReportError(f"refusing to delete unmanaged generation directory: {path}")
+    metadata_path = path / GENERATION_OWNER_FILENAME
+    for child in sorted(path.iterdir(), key=lambda p: p.name):
+        if child.name == GENERATION_OWNER_FILENAME:
+            continue
+        if child.is_symlink() or not child.is_dir():
+            child.unlink()
+        else:
+            _remove_tree_no_follow(child)
+    metadata_path.unlink()
+    path.rmdir()
+
+
+def _cleanup_owned_generations(generations: Path, keep: set[str]) -> None:
+    """Delete only positively owned obsolete generations; preserve everything else."""
+    for child in sorted(generations.iterdir(), key=lambda p: p.name):
+        if child.name in keep or child.name == "current":
+            continue
+        if child.name.startswith(GENERATION_PREFIX):
+            if _read_owned_generation(child) is None:
+                raise CostReportError(f"unmanaged or symlinked generation directory: {child}")
+            _remove_owned_generation(child)
+        elif child.name.startswith(STAGING_PREFIX):
+            if _read_owned_generation(child, staging=True) is None:
+                raise CostReportError(f"unmanaged or symlinked staging directory: {child}")
+            _remove_owned_generation(child, staging=True)
+        # Unrelated operator files/directories/symlinks are preserved.
+
+
 def _ensure_managed_link(out_dir: Path, name: str) -> bool:
     """Create a managed top-level symlink; return True when newly created."""
     link = out_dir / name
@@ -768,100 +896,110 @@ def write_reports(
         raise CostReportError(f"output path exists and is not a directory: {out_dir}")
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    generations = out_dir / ".generations"
-    generations.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=generations))
-    generation_name = f"gen-{uuid.uuid4().hex}"
-    gen_dir = generations / generation_name
-    written_names: list[str] = []
-    try:
-        summary_lines = [
-            "# Broker all-in cost report",
-            "",
-            f"- Generated: {generated_at or datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')}",
-            f"- Entry windows: {ENTRY_WINDOW_LABEL}",
-            "- Actionable round-turn pips = pooled spread pips + commission basis multiplier x measured commission",
-            "",
-        ]
-        for broker_dir in broker_dirs:
-            payload, extra = compute_broker_costs(
-                broker_dir, generated_at=generated_at, clock_rules_path=clock_rules_path
-            )
-            meta = payload["_meta"]
-            broker = meta["broker"]
-            if "/" in broker or "\\" in broker or broker in (".", ".."):
-                raise CostReportError(f"invalid broker name {broker!r}")
-            actionable = bool(meta.get("actionable"))
-            filename = f"{broker}.json" if actionable else f"{broker}.diagnostic.json"
-            (staging / filename).write_text(
-                json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8"
-            )
-            written_names.append(filename)
-            reason = meta.get("diagnostic_reason")
-            summary_lines += [
-                f"## {broker}",
-                "",
-                f"- Status: {'ACTIONABLE' if actionable else 'DIAGNOSTIC ONLY'}"
-                + (f" ({reason})" if reason else ""),
-                f"- Account server: `{meta.get('account_server')}`",
-                f"- Clock rule: {meta.get('clock_rule')} ({meta.get('clock_rule_status')})",
-                f"- Commission: {_fmt(meta.get('commission_usd_per_lot_per_side'), 4)} USD/lot "
-                f"(status: {meta.get('commission_status')}, basis: {meta.get('commission_basis')}, "
-                f"multiplier: {meta.get('commission_round_trip_multiplier')}, "
-                f"samples: {meta.get('commission_samples')})",
-                f"- Spread stat: {meta.get('spread_stat')}",
-                f"- Window ticks: {meta.get('n_ticks')}",
-                "",
-                "| Pair | Spread pips | Commission pp/side | Round-turn pips | Window ticks | Method |",
-                "|------|-------------:|-------------------:|----------------:|-------------:|--------|",
-            ]
-            for symbol in sorted(extra["details"]):
-                detail = extra["details"][symbol]
-                if "skipped" in detail:
-                    continue
-                summary_lines.append(
-                    f"| {symbol} | {_fmt(detail.get('spread_pips'), 3)} | "
-                    f"{_fmt(detail.get('commission_pips_per_side'), 3)} | "
-                    f"{_fmt(detail.get('round_turn_pips'), 2)} | {detail.get('window_ticks')} | "
-                    f"{detail.get('spread_method')} |"
-                )
-            summary_lines.append("")
-        (staging / "summary.md").write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
-        written_names.append("summary.md")
+    with _publication_lock(out_dir):
+        generations = out_dir / ".generations"
+        if generations.is_symlink():
+            raise CostReportError(f"refusing symlinked generations directory: {generations}")
+        if generations.exists() and not generations.is_dir():
+            raise CostReportError(f"generations path exists and is not a directory: {generations}")
+        generations.mkdir(parents=True, exist_ok=True)
+        _validate_generation_tree(generations)
 
-        staging.rename(gen_dir)
-        created_links: list[Path] = []
-        swapped = False
+        staging = Path(tempfile.mkdtemp(prefix=STAGING_PREFIX, dir=generations))
+        suffix = staging.name[len(STAGING_PREFIX) :]
+        generation_name = f"{GENERATION_PREFIX}{suffix}"
+        gen_dir = generations / generation_name
+        created_at = generated_at or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        written_names: list[str] = []
         try:
-            for name in written_names:
-                if _ensure_managed_link(out_dir, name):
-                    created_links.append(out_dir / name)
-            _swap_current_pointer(generations, generation_name)
-            swapped = True
-        except Exception:
-            for link in created_links:
-                try:
-                    if link.is_symlink():
-                        link.unlink()
-                except OSError:
-                    pass
-            if not swapped:
-                shutil.rmtree(gen_dir, ignore_errors=True)
-            raise
+            (staging / GENERATION_OWNER_FILENAME).write_text(
+                json.dumps(
+                    _generation_metadata(generation_name, created_at), indent=2, sort_keys=True
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            summary_lines = [
+                "# Broker all-in cost report",
+                "",
+                f"- Generated: {created_at}",
+                f"- Entry windows: {ENTRY_WINDOW_LABEL}",
+                "- Actionable round-turn pips = pooled spread pips + commission basis multiplier x measured commission",
+                "",
+            ]
+            for broker_dir in broker_dirs:
+                payload, extra = compute_broker_costs(
+                    broker_dir, generated_at=generated_at, clock_rules_path=clock_rules_path
+                )
+                meta = payload["_meta"]
+                broker = meta["broker"]
+                if "/" in broker or "\\" in broker or broker in (".", ".."):
+                    raise CostReportError(f"invalid broker name {broker!r}")
+                actionable = bool(meta.get("actionable"))
+                filename = f"{broker}.json" if actionable else f"{broker}.diagnostic.json"
+                (staging / filename).write_text(
+                    json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8"
+                )
+                written_names.append(filename)
+                reason = meta.get("diagnostic_reason")
+                summary_lines += [
+                    f"## {broker}",
+                    "",
+                    f"- Status: {'ACTIONABLE' if actionable else 'DIAGNOSTIC ONLY'}"
+                    + (f" ({reason})" if reason else ""),
+                    f"- Account server: `{meta.get('account_server')}`",
+                    f"- Clock rule: {meta.get('clock_rule')} ({meta.get('clock_rule_status')})",
+                    f"- Commission: {_fmt(meta.get('commission_usd_per_lot_per_side'), 4)} USD/lot "
+                    f"(status: {meta.get('commission_status')}, basis: {meta.get('commission_basis')}, "
+                    f"multiplier: {meta.get('commission_round_trip_multiplier')}, "
+                    f"samples: {meta.get('commission_samples')})",
+                    f"- Spread stat: {meta.get('spread_stat')}",
+                    f"- Window ticks: {meta.get('n_ticks')}",
+                    "",
+                    "| Pair | Spread pips | Commission pp/side | Round-turn pips | Window ticks | Method |",
+                    "|------|-------------:|-------------------:|----------------:|-------------:|--------|",
+                ]
+                for symbol in sorted(extra["details"]):
+                    detail = extra["details"][symbol]
+                    if "skipped" in detail:
+                        continue
+                    summary_lines.append(
+                        f"| {symbol} | {_fmt(detail.get('spread_pips'), 3)} | "
+                        f"{_fmt(detail.get('commission_pips_per_side'), 3)} | "
+                        f"{_fmt(detail.get('round_turn_pips'), 2)} | {detail.get('window_ticks')} | "
+                        f"{detail.get('spread_method')} |"
+                    )
+                summary_lines.append("")
+            (staging / "summary.md").write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
+            written_names.append("summary.md")
 
-        _cleanup_stale_managed_links(out_dir, set(written_names))
-        for child in list(generations.iterdir()):
-            if child.name in ("current", generation_name):
-                continue
-            if child.is_dir() and not child.is_symlink():
-                shutil.rmtree(child, ignore_errors=True)
-            else:
-                with contextlib.suppress(OSError):
-                    child.unlink()
-    except Exception:
-        if staging.exists():
-            shutil.rmtree(staging, ignore_errors=True)
-        raise
+            staging.rename(gen_dir)
+            created_links: list[Path] = []
+            swapped = False
+            try:
+                for name in written_names:
+                    if _ensure_managed_link(out_dir, name):
+                        created_links.append(out_dir / name)
+                _swap_current_pointer(generations, generation_name)
+                swapped = True
+            except Exception:
+                for link in created_links:
+                    try:
+                        if link.is_symlink():
+                            link.unlink()
+                    except OSError:
+                        pass
+                if not swapped and gen_dir.exists():
+                    _remove_owned_generation(gen_dir)
+                raise
+
+            _cleanup_stale_managed_links(out_dir, set(written_names))
+            _cleanup_owned_generations(generations, {generation_name})
+        except Exception:
+            if staging.exists():
+                with contextlib.suppress(Exception):
+                    _remove_owned_generation(staging, staging=True)
+            raise
     return [out_dir / name for name in written_names]
 
 def main(argv: list[str] | None = None) -> int:

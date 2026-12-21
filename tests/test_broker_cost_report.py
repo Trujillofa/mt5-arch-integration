@@ -421,6 +421,13 @@ def test_a09_report_generation_preserves_unrelated_output_files(tmp_path: Path) 
     nested = out / "operator-dir"
     nested.mkdir()
     (nested / "keep.txt").write_text("nested\n", encoding="utf-8")
+    generations = out / ".generations"
+    generations.mkdir()
+    gen_note = generations / "operator-notes.txt"
+    gen_note.write_text("keep generations note\n", encoding="utf-8")
+    gen_dir = generations / "operator-dir"
+    gen_dir.mkdir()
+    (gen_dir / "keep.txt").write_text("keep generations dir\n", encoding="utf-8")
     _write_export(exports)
     rules = _write_clock_rules(tmp_path)
     assert bcr.main(
@@ -428,6 +435,8 @@ def test_a09_report_generation_preserves_unrelated_output_files(tmp_path: Path) 
     ) == 0
     assert notes.read_text(encoding="utf-8") == "keep me\n"
     assert (nested / "keep.txt").read_text(encoding="utf-8") == "nested\n"
+    assert gen_note.read_text(encoding="utf-8") == "keep generations note\n"
+    assert (gen_dir / "keep.txt").read_text(encoding="utf-8") == "keep generations dir\n"
     assert (out / "vantage.json").is_symlink()
     assert (out / "vantage.json").read_text(encoding="utf-8")
 
@@ -508,3 +517,116 @@ def test_a13_verified_clock_requires_evidence_and_manifest_match(tmp_path: Path)
     assert not (out / "vantage.json").exists()
     diagnostic = json.loads((out / "vantage.diagnostic.json").read_text())
     assert diagnostic["_meta"]["diagnostic_reason"] == "clock_evidence_missing"
+
+
+def test_unmanaged_or_symlinked_generation_rejected_and_preserved(tmp_path: Path) -> None:
+    exports = tmp_path / "exports"
+    _write_export(exports)
+    rules = _write_clock_rules(tmp_path)
+    out = tmp_path / "out"
+    generations = out / ".generations"
+    generations.mkdir(parents=True)
+
+    # Unmanaged directory that merely looks like a generation.
+    fake_gen = generations / ("gen-" + "a" * 32)
+    fake_gen.mkdir()
+    (fake_gen / "keep.txt").write_text("operator data\n", encoding="utf-8")
+    assert bcr.main(
+        ["--exports-dir", str(exports), "--out-dir", str(out), "--clock-rules", str(rules)]
+    ) == 1
+    assert (fake_gen / "keep.txt").read_text(encoding="utf-8") == "operator data\n"
+    assert not (out / "vantage.json").exists()
+
+    # Symlinked generation-looking entry must also be rejected, not followed/deleted.
+    fake_gen.rename(tmp_path / "held")
+    target = tmp_path / "target-gen"
+    target.mkdir()
+    (target / "keep.txt").write_text("target\n", encoding="utf-8")
+    (generations / ("gen-" + "b" * 32)).symlink_to(target)
+    assert bcr.main(
+        ["--exports-dir", str(exports), "--out-dir", str(out), "--clock-rules", str(rules)]
+    ) == 1
+    assert (target / "keep.txt").read_text(encoding="utf-8") == "target\n"
+
+
+def test_concurrent_publishers_are_serialized(tmp_path: Path) -> None:
+    import threading
+
+    exports = tmp_path / "exports"
+    _write_export(exports)
+    rules = _write_clock_rules(tmp_path)
+    out = tmp_path / "out"
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(2)
+
+    def publish() -> None:
+        try:
+            barrier.wait(timeout=5)
+            bcr.write_reports(exports, out, clock_rules_path=rules)
+        except BaseException as exc:  # pragma: no cover - failure path assertion
+            errors.append(exc)
+
+    threads = [threading.Thread(target=publish) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+    assert not errors, errors
+    assert all(not t.is_alive() for t in threads)
+    generations = out / ".generations"
+    gen_dirs = [
+        p for p in generations.iterdir()
+        if p.name.startswith(bcr.GENERATION_PREFIX) and p.is_dir() and not p.is_symlink()
+    ]
+    assert len(gen_dirs) == 1, gen_dirs
+    assert (out / "vantage.json").is_symlink()
+    json.loads((out / "vantage.json").read_text(encoding="utf-8"))
+    assert (out / "summary.md").is_file()
+
+
+def test_interrupted_cleanup_recovers_on_next_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exports = tmp_path / "exports"
+    _write_export(exports)
+    rules = _write_clock_rules(tmp_path)
+    out = tmp_path / "out"
+    bcr.write_reports(exports, out, clock_rules_path=rules)
+    generations = out / ".generations"
+    old_gens = [
+        p for p in generations.iterdir()
+        if p.name.startswith(bcr.GENERATION_PREFIX) and p.is_dir() and not p.is_symlink()
+    ]
+    assert len(old_gens) == 1
+    old_gen = old_gens[0]
+    # Add an extra file so partial deletion is observable.
+    (old_gen / "partial.txt").write_text("partial\n", encoding="utf-8")
+
+    real_remove = bcr._remove_owned_generation
+    calls = {"n": 0}
+
+    def interrupted_remove(path: Path, *, staging: bool = False) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Simulate interruption after deleting one child but before metadata.
+            (path / "partial.txt").unlink()
+            raise OSError("simulated interrupted cleanup")
+        real_remove(path, staging=staging)
+
+    monkeypatch.setattr(bcr, "_remove_owned_generation", interrupted_remove)
+    with pytest.raises(OSError, match="simulated interrupted cleanup"):
+        bcr.write_reports(exports, out, clock_rules_path=rules)
+    # New generation is already current and complete; old owned gen remains.
+    assert (out / "vantage.json").is_symlink()
+    assert old_gen.is_dir()
+    assert (old_gen / bcr.GENERATION_OWNER_FILENAME).is_file()
+
+    monkeypatch.setattr(bcr, "_remove_owned_generation", real_remove)
+    bcr.write_reports(exports, out, clock_rules_path=rules)
+    remaining = [
+        p for p in generations.iterdir()
+        if p.name.startswith(bcr.GENERATION_PREFIX) and p.is_dir() and not p.is_symlink()
+    ]
+    assert len(remaining) == 1
+    assert not old_gen.exists()
+    json.loads((out / "vantage.json").read_text(encoding="utf-8"))
