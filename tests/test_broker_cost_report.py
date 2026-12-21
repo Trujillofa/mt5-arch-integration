@@ -245,9 +245,12 @@ def test_unknown_commission_is_diagnostic_not_actionable(tmp_path: Path) -> None
     _write_export(exports, commission=None, source=None)
     out = tmp_path / "out"
     rules = _write_clock_rules(tmp_path)
-    assert bcr.main(
-        ["--exports-dir", str(exports), "--out-dir", str(out), "--clock-rules", str(rules)]
-    ) == 0
+    assert (
+        bcr.main(
+            ["--exports-dir", str(exports), "--out-dir", str(out), "--clock-rules", str(rules)]
+        )
+        == 0
+    )
     assert not (out / "vantage.json").exists()
     diagnostic = json.loads((out / "vantage.diagnostic.json").read_text())
     assert diagnostic["_meta"]["actionable"] is False
@@ -270,9 +273,7 @@ def test_unverified_clock_is_diagnostic_only(tmp_path: Path) -> None:
 
 def test_zero_commission_with_deals_is_actionable(tmp_path: Path) -> None:
     broker_dir = _write_export(tmp_path / "exports", commission=0.0, source="deals")
-    payload, _ = bcr.compute_broker_costs(
-        broker_dir, clock_rules_path=_write_clock_rules(tmp_path)
-    )
+    payload, _ = bcr.compute_broker_costs(broker_dir, clock_rules_path=_write_clock_rules(tmp_path))
     assert payload["_meta"]["actionable"] is True
     assert payload["_meta"]["commission_status"] == "verified_zero"
     assert payload["EURUSD"] == 1.2
@@ -282,9 +283,7 @@ def test_round_trip_basis_uses_multiplier_one(tmp_path: Path) -> None:
     broker_dir = _write_export(
         tmp_path / "exports", commission=2.5, source="deals", basis="round_trip", multiplier=1
     )
-    payload, _ = bcr.compute_broker_costs(
-        broker_dir, clock_rules_path=_write_clock_rules(tmp_path)
-    )
+    payload, _ = bcr.compute_broker_costs(broker_dir, clock_rules_path=_write_clock_rules(tmp_path))
     assert payload["_meta"]["commission_basis"] == "round_trip"
     assert payload["EURUSD"] == 1.45  # 1.2 + 1 * (2.5/10)
 
@@ -402,9 +401,7 @@ def test_invalid_daily_coverage_rejected(tmp_path: Path) -> None:
     broker_dir = _write_export(
         tmp_path / "exports",
         manifest_overrides={
-            "daily_coverage": [
-                {"symbol": "EURUSD", "date": "2026.01.01", "status": "failed"}
-            ]
+            "daily_coverage": [{"symbol": "EURUSD", "date": "2026.01.01", "status": "failed"}]
         },
     )
     with pytest.raises(bcr.CostReportError, match="daily_coverage bad status"):
@@ -430,9 +427,12 @@ def test_a09_report_generation_preserves_unrelated_output_files(tmp_path: Path) 
     (gen_dir / "keep.txt").write_text("keep generations dir\n", encoding="utf-8")
     _write_export(exports)
     rules = _write_clock_rules(tmp_path)
-    assert bcr.main(
-        ["--exports-dir", str(exports), "--out-dir", str(out), "--clock-rules", str(rules)]
-    ) == 0
+    assert (
+        bcr.main(
+            ["--exports-dir", str(exports), "--out-dir", str(out), "--clock-rules", str(rules)]
+        )
+        == 0
+    )
     assert notes.read_text(encoding="utf-8") == "keep me\n"
     assert (nested / "keep.txt").read_text(encoding="utf-8") == "nested\n"
     assert gen_note.read_text(encoding="utf-8") == "keep generations note\n"
@@ -463,15 +463,20 @@ def test_a11_interrupted_publication_preserves_last_complete_generation(
     out = tmp_path / "out"
     rules = _write_clock_rules(tmp_path)
     _write_export(exports)
-    assert bcr.main(
-        ["--exports-dir", str(exports), "--out-dir", str(out), "--clock-rules", str(rules)]
-    ) == 0
+    assert (
+        bcr.main(
+            ["--exports-dir", str(exports), "--out-dir", str(out), "--clock-rules", str(rules)]
+        )
+        == 0
+    )
     old_json = (out / "vantage.json").read_text(encoding="utf-8")
     old_summary = (out / "summary.md").read_text(encoding="utf-8")
 
     _write_export(exports, commission=3.5, source="deals")
+
     def fail_swap(generations: Path, generation_name: str) -> None:
         raise OSError("simulated crash before pointer swap")
+
     monkeypatch.setattr(bcr, "_swap_current_pointer", fail_swap)
     with pytest.raises(OSError, match="simulated crash"):
         bcr.write_reports(exports, out, clock_rules_path=rules)
@@ -480,7 +485,9 @@ def test_a11_interrupted_publication_preserves_last_complete_generation(
     assert not list((out / ".generations").glob(".staging-*"))
     # Pointer still targets the previous complete generation.
     assert (out / ".generations" / "current").is_symlink()
-    assert (out / ".generations" / "current" / "vantage.json").read_text(encoding="utf-8") == old_json
+    assert (out / ".generations" / "current" / "vantage.json").read_text(
+        encoding="utf-8"
+    ) == old_json
 
 
 @pytest.mark.parametrize(
@@ -511,9 +518,12 @@ def test_a13_verified_clock_requires_evidence_and_manifest_match(tmp_path: Path)
     _write_export(exports)
     rules = _write_clock_rules(tmp_path, evidence="")
     out = tmp_path / "out"
-    assert bcr.main(
-        ["--exports-dir", str(exports), "--out-dir", str(out), "--clock-rules", str(rules)]
-    ) == 0
+    assert (
+        bcr.main(
+            ["--exports-dir", str(exports), "--out-dir", str(out), "--clock-rules", str(rules)]
+        )
+        == 0
+    )
     assert not (out / "vantage.json").exists()
     diagnostic = json.loads((out / "vantage.diagnostic.json").read_text())
     assert diagnostic["_meta"]["diagnostic_reason"] == "clock_evidence_missing"
@@ -531,9 +541,12 @@ def test_unmanaged_or_symlinked_generation_rejected_and_preserved(tmp_path: Path
     fake_gen = generations / ("gen-" + "a" * 32)
     fake_gen.mkdir()
     (fake_gen / "keep.txt").write_text("operator data\n", encoding="utf-8")
-    assert bcr.main(
-        ["--exports-dir", str(exports), "--out-dir", str(out), "--clock-rules", str(rules)]
-    ) == 1
+    assert (
+        bcr.main(
+            ["--exports-dir", str(exports), "--out-dir", str(out), "--clock-rules", str(rules)]
+        )
+        == 1
+    )
     assert (fake_gen / "keep.txt").read_text(encoding="utf-8") == "operator data\n"
     assert not (out / "vantage.json").exists()
 
@@ -543,9 +556,12 @@ def test_unmanaged_or_symlinked_generation_rejected_and_preserved(tmp_path: Path
     target.mkdir()
     (target / "keep.txt").write_text("target\n", encoding="utf-8")
     (generations / ("gen-" + "b" * 32)).symlink_to(target)
-    assert bcr.main(
-        ["--exports-dir", str(exports), "--out-dir", str(out), "--clock-rules", str(rules)]
-    ) == 1
+    assert (
+        bcr.main(
+            ["--exports-dir", str(exports), "--out-dir", str(out), "--clock-rules", str(rules)]
+        )
+        == 1
+    )
     assert (target / "keep.txt").read_text(encoding="utf-8") == "target\n"
 
 
@@ -575,7 +591,8 @@ def test_concurrent_publishers_are_serialized(tmp_path: Path) -> None:
     assert all(not t.is_alive() for t in threads)
     generations = out / ".generations"
     gen_dirs = [
-        p for p in generations.iterdir()
+        p
+        for p in generations.iterdir()
         if p.name.startswith(bcr.GENERATION_PREFIX) and p.is_dir() and not p.is_symlink()
     ]
     assert len(gen_dirs) == 1, gen_dirs
@@ -594,7 +611,8 @@ def test_interrupted_cleanup_recovers_on_next_run(
     bcr.write_reports(exports, out, clock_rules_path=rules)
     generations = out / ".generations"
     old_gens = [
-        p for p in generations.iterdir()
+        p
+        for p in generations.iterdir()
         if p.name.startswith(bcr.GENERATION_PREFIX) and p.is_dir() and not p.is_symlink()
     ]
     assert len(old_gens) == 1
@@ -624,9 +642,77 @@ def test_interrupted_cleanup_recovers_on_next_run(
     monkeypatch.setattr(bcr, "_remove_owned_generation", real_remove)
     bcr.write_reports(exports, out, clock_rules_path=rules)
     remaining = [
-        p for p in generations.iterdir()
+        p
+        for p in generations.iterdir()
         if p.name.startswith(bcr.GENERATION_PREFIX) and p.is_dir() and not p.is_symlink()
     ]
     assert len(remaining) == 1
     assert not old_gen.exists()
     json.loads((out / "vantage.json").read_text(encoding="utf-8"))
+
+
+def test_r09_interrupted_cleanup_after_marker_deletion_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exports = tmp_path / "exports"
+    _write_export(exports)
+    rules = _write_clock_rules(tmp_path)
+    out = tmp_path / "out"
+    bcr.write_reports(exports, out, clock_rules_path=rules)
+    generations = out / ".generations"
+
+    real_delete = bcr._delete_retired_entry
+    calls = {"n": 0}
+
+    def interrupted_delete(path: Path) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Simulate interruption after the ownership marker was removed.
+            metadata = path / bcr.GENERATION_OWNER_FILENAME
+            if metadata.exists():
+                metadata.unlink()
+            raise OSError("simulated interruption after marker deletion")
+        real_delete(path)
+
+    monkeypatch.setattr(bcr, "_delete_retired_entry", interrupted_delete)
+    with pytest.raises(OSError, match="simulated interruption after marker deletion"):
+        bcr.write_reports(exports, out, clock_rules_path=rules)
+    retired_root = generations / bcr.RETIRED_DIRNAME
+    assert any(p.is_dir() for p in retired_root.iterdir()), "retired tree retained after crash"
+    # The last complete generation is still published.
+    json.loads((out / "vantage.json").read_text(encoding="utf-8"))
+
+    monkeypatch.setattr(bcr, "_delete_retired_entry", real_delete)
+    # The very next publication must recover rather than reject the leftover.
+    bcr.write_reports(exports, out, clock_rules_path=rules)
+    for p in retired_root.iterdir():
+        if p.name.startswith(bcr.GENERATION_PREFIX):
+            assert not p.exists()
+    remaining = [
+        p
+        for p in generations.iterdir()
+        if p.name.startswith(bcr.GENERATION_PREFIX) and p.is_dir() and not p.is_symlink()
+    ]
+    assert len(remaining) == 1
+    json.loads((out / "vantage.json").read_text(encoding="utf-8"))
+
+
+def test_r10_unmanaged_empty_generation_directory_preserved_and_rejected(
+    tmp_path: Path,
+) -> None:
+    exports = tmp_path / "exports"
+    _write_export(exports)
+    rules = _write_clock_rules(tmp_path)
+    out = tmp_path / "out"
+    generations = out / ".generations"
+    generations.mkdir(parents=True)
+    empty_operator_dir = generations / ("gen-" + "c" * 32)
+    empty_operator_dir.mkdir()
+    assert (
+        bcr.main(
+            ["--exports-dir", str(exports), "--out-dir", str(out), "--clock-rules", str(rules)]
+        )
+        == 1
+    )
+    assert empty_operator_dir.is_dir(), "unmanaged empty generation directory must be preserved"
+    assert not (out / "vantage.json").exists()

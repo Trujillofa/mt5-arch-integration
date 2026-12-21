@@ -48,6 +48,7 @@ GENERATION_SCHEMA_VERSION = 1
 GENERATION_OWNER_FILENAME = ".generation-owner.json"
 GENERATION_PREFIX = "gen-"
 STAGING_PREFIX = ".staging-"
+RETIRED_DIRNAME = ".retired"
 
 REQUIRED_COLUMNS: tuple[str, ...] = (
     "symbol",
@@ -231,9 +232,13 @@ def _verify_manifest_export(
         raise CostReportError(f"{broker_dir}: missing tick_spreads_complete.json")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("schema_version") != EXPECTED_SCHEMA_VERSION:
-        raise CostReportError(f"{broker_dir}: unsupported schema_version {manifest.get('schema_version')!r}")
+        raise CostReportError(
+            f"{broker_dir}: unsupported schema_version {manifest.get('schema_version')!r}"
+        )
     if manifest.get("exporter_version") != EXPECTED_EXPORTER_VERSION:
-        raise CostReportError(f"{broker_dir}: exporter_version mismatch {manifest.get('exporter_version')!r}")
+        raise CostReportError(
+            f"{broker_dir}: exporter_version mismatch {manifest.get('exporter_version')!r}"
+        )
     if manifest.get("clock_rule") != EXPECTED_CLOCK_RULE:
         raise CostReportError(f"{broker_dir}: clock_rule mismatch {manifest.get('clock_rule')!r}")
     if manifest.get("clock_rule_version") != 1:
@@ -247,7 +252,11 @@ def _verify_manifest_export(
         raise CostReportError(f"{broker_dir}: skipped symbols {manifest.get('symbols_skipped')!r}")
 
     requested = manifest.get("symbols_requested")
-    if not isinstance(requested, list) or not requested or not all(isinstance(s, str) and s for s in requested):
+    if (
+        not isinstance(requested, list)
+        or not requested
+        or not all(isinstance(s, str) and s for s in requested)
+    ):
         raise CostReportError(f"{broker_dir}: missing/invalid symbols_requested")
     if len(set(requested)) != len(requested):
         raise CostReportError(f"{broker_dir}: duplicate symbols_requested")
@@ -391,9 +400,7 @@ def _verify_manifest_export(
         hist_bucket_counts[bucket] += h["count"]
         hist_ticks_by_symbol[h["symbol"]] += h["count"]
     if set(hist_bucket_counts) != set(summary_bucket_ticks):
-        raise CostReportError(
-            f"{broker_dir}: histogram buckets do not match summary buckets"
-        )
+        raise CostReportError(f"{broker_dir}: histogram buckets do not match summary buckets")
     for bucket, count in hist_bucket_counts.items():
         if count != summary_bucket_ticks[bucket]:
             raise CostReportError(
@@ -530,6 +537,7 @@ def _load_clock_rule_status(
         return result
     return result
 
+
 def _resolve_commission(
     manifest: dict[str, Any], broker_dir: Path
 ) -> tuple[float | None, str | None, str, str | None, int | None]:
@@ -551,9 +559,11 @@ def _resolve_commission(
         evidence = str(manifest.get("commission_override_evidence") or "").strip()
         if not evidence:
             raise CostReportError(f"{broker_dir}: override commission missing evidence")
-    currency = str(
-        manifest.get("commission_currency") or manifest.get("account_currency") or ""
-    ).strip().upper()
+    currency = (
+        str(manifest.get("commission_currency") or manifest.get("account_currency") or "")
+        .strip()
+        .upper()
+    )
     if currency != "USD":
         raise CostReportError(
             f"{broker_dir}: unsupported commission currency {currency!r}; only USD actionable"
@@ -566,8 +576,10 @@ def _resolve_commission(
         valid_multiplier = 1
     else:
         return commission_usd, source, "ambiguous", basis, None
-    status = "verified_zero" if commission_usd == 0.0 else (
-        "measured" if source == "deals" else "override"
+    status = (
+        "verified_zero"
+        if commission_usd == 0.0
+        else ("measured" if source == "deals" else "override")
     )
     return commission_usd, source, status, basis, valid_multiplier
 
@@ -798,6 +810,10 @@ def _validate_generation_tree(generations: Path) -> None:
             if child.is_symlink() or _read_owned_generation(child, staging=True) is None:
                 raise CostReportError(f"unmanaged or symlinked staging directory: {child}")
             continue
+        if child.name == RETIRED_DIRNAME:
+            if child.is_symlink() or not child.is_dir():
+                raise CostReportError(f"unmanaged or symlinked retired directory: {child}")
+            continue
         # Unrelated operator files/directories/symlinks are preserved.
 
 
@@ -811,10 +827,25 @@ def _remove_tree_no_follow(root: Path) -> None:
     root.rmdir()
 
 
-def _remove_owned_generation(path: Path, *, staging: bool = False) -> None:
-    """Delete an owned generation/staging tree, metadata last for crash recovery."""
-    if _read_owned_generation(path, staging=staging) is None:
-        raise CostReportError(f"refusing to delete unmanaged generation directory: {path}")
+def _retired_area(generations: Path) -> Path:
+    """Return the explicitly managed retirement area, failing closed on unsafe entries."""
+    retired = generations / RETIRED_DIRNAME
+    if retired.is_symlink():
+        raise CostReportError(f"refusing symlinked retired directory: {retired}")
+    if retired.exists() and not retired.is_dir():
+        raise CostReportError(f"retired path exists and is not a directory: {retired}")
+    retired.mkdir(exist_ok=True)
+    return retired
+
+
+def _is_managed_generation_name(name: str) -> bool:
+    return name.startswith(GENERATION_PREFIX) or name.startswith(STAGING_PREFIX)
+
+
+def _delete_retired_entry(path: Path) -> None:
+    """Delete a retired tree; safe to interrupt at any point for later recovery."""
+    if path.is_symlink() or not path.is_dir():
+        raise CostReportError(f"refusing to delete non-directory retired entry: {path}")
     metadata_path = path / GENERATION_OWNER_FILENAME
     for child in sorted(path.iterdir(), key=lambda p: p.name):
         if child.name == GENERATION_OWNER_FILENAME:
@@ -823,8 +854,39 @@ def _remove_owned_generation(path: Path, *, staging: bool = False) -> None:
             child.unlink()
         else:
             _remove_tree_no_follow(child)
-    metadata_path.unlink()
+    if metadata_path.is_symlink() or metadata_path.exists():
+        metadata_path.unlink()
     path.rmdir()
+
+
+def _recover_retired_entries(generations: Path) -> None:
+    """Finish interrupted retirements; preserve unrelated files in the retired area."""
+    retired = generations / RETIRED_DIRNAME
+    if not retired.exists() and not retired.is_symlink():
+        return
+    if retired.is_symlink() or not retired.is_dir():
+        raise CostReportError(f"unmanaged or symlinked retired directory: {retired}")
+    for child in sorted(retired.iterdir(), key=lambda p: p.name):
+        if not _is_managed_generation_name(child.name):
+            continue
+        if child.is_symlink() or not child.is_dir():
+            raise CostReportError(f"unmanaged or symlinked retired entry: {child}")
+        _delete_retired_entry(child)
+
+
+def _remove_owned_generation(path: Path, *, staging: bool = False) -> None:
+    """Atomically retire an owned generation/staging tree, then delete it.
+
+    Renaming into the managed retirement area first means an interruption while
+    deleting the tree can never leave an unowned ``gen-*``/``.staging-*`` entry
+    that blocks the next publication.
+    """
+    if _read_owned_generation(path, staging=staging) is None:
+        raise CostReportError(f"refusing to delete unmanaged generation directory: {path}")
+    retired_root = _retired_area(path.parent)
+    retired_path = retired_root / f"{path.name}.retired-{uuid.uuid4().hex[:12]}"
+    os.rename(path, retired_path)
+    _delete_retired_entry(retired_path)
 
 
 def _cleanup_owned_generations(generations: Path, keep: set[str]) -> None:
@@ -904,6 +966,7 @@ def write_reports(
             raise CostReportError(f"generations path exists and is not a directory: {generations}")
         generations.mkdir(parents=True, exist_ok=True)
         _validate_generation_tree(generations)
+        _recover_retired_entries(generations)
 
         staging = Path(tempfile.mkdtemp(prefix=STAGING_PREFIX, dir=generations))
         suffix = staging.name[len(STAGING_PREFIX) :]
@@ -1002,13 +1065,18 @@ def write_reports(
             raise
     return [out_dir / name for name in written_names]
 
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exports-dir", type=Path, default=DEFAULT_EXPORTS_DIR)
     parser.add_argument("--out-dir", type=Path, default=None)
-    parser.add_argument("--date", default=None, help="Output date folder YYYY-MM-DD (UTC today default)")
+    parser.add_argument(
+        "--date", default=None, help="Output date folder YYYY-MM-DD (UTC today default)"
+    )
     parser.add_argument("--generated-at", default=None, help="Override generated UTC timestamp")
-    parser.add_argument("--clock-rules", type=Path, default=None, help="Path to broker_install_dirs.json")
+    parser.add_argument(
+        "--clock-rules", type=Path, default=None, help="Path to broker_install_dirs.json"
+    )
     args = parser.parse_args(argv)
     date_tag = args.date or datetime.now(UTC).strftime("%Y-%m-%d")
     out_dir = args.out_dir or (DEFAULT_OUT_ROOT / date_tag)
