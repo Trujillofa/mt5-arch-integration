@@ -35,9 +35,6 @@ ops/diagnostics/
 # Compiled MetaTrader binaries (repo tracks .mq5 sources only)
 mql5/**/*.ex5
 
-# Tick-spread exports (bulk raw CSV/JSON stays local; reports are outputs)
-results/broker_costs/exports/
-
 # Runtime artifacts
 data/
 logs/
@@ -139,3 +136,6 @@ pi-session-*.html
 
 # live_trader per-intent state (runtime)
 state/
+
+# Tick-spread exports (bulk raw CSV/JSON stays local; reports are outputs)
+results/broker_costs/exports/
