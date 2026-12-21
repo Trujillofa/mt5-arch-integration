@@ -72,6 +72,7 @@ SRC_SCRIPTS=(
   "${ROOT}/mql5/Scripts/ExportSymbolSyncAudit.mq5"
   "${ROOT}/mql5/Scripts/ExportXauHistory.mq5"
   "${ROOT}/mql5/Scripts/ExportInstrumentHistory.mq5"
+  "${ROOT}/mql5/Scripts/ExportTickSpreads.mq5"
   "${ROOT}/mql5/Scripts/ExportUsIndexM5.mq5"
 )
 # Runtime data (no recompile needed — regenerate with scripts/tpl_to_sr_levels.py)
