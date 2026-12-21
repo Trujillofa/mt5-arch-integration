@@ -20,7 +20,7 @@ export function FtmoLiveFollow() {
   const hint = useMemo(() => {
     if (!ftmoIsMaster) return "Make FTMO the master before arming terminal follow.";
     if (armed) {
-      return "Armed. Only new FTMO terminal tickets copy to armed slaves. Closes and later SL/TP edits follow. Leftovers at arm stay uncopied. Refresh turns this off.";
+      return "Armed. Current FTMO tickets and new terminal tickets copy to armed slaves. Closes and later SL/TP edits follow. Refresh turns this off.";
     }
     if (!ack) return "Tick the acknowledgement. New terminal tickets copy live onto armed slaves.";
     if (confirm !== FTMO_LIVE_CONFIRM) return `Type ${FTMO_LIVE_CONFIRM} exactly.`;
@@ -45,10 +45,10 @@ export function FtmoLiveFollow() {
           FTMO terminal follow
         </p>
         <p className="text-xs text-muted-foreground">
-          When armed, new clicks in the FTMO terminal (market and pending) copy onto armed
+          When armed, the current FTMO book and later terminal tickets copy onto armed
           live slaves. Later SL/TP edits fan out. When the FTMO ticket is gone, the slave
-          group closes or cancels. Does not OrderSend on FTMO. Tickets already open at arm
-          stay leftovers. Session-only — a refresh disarms.
+          group closes or cancels. Does not OrderSend on FTMO. Follow keeps polling even
+          if you switch cards. Session-only — a refresh disarms.
         </p>
       </div>
 
@@ -63,8 +63,8 @@ export function FtmoLiveFollow() {
           }}
         />
         <span>
-          Follow new FTMO 541163357 terminal tickets onto armed slaves. Not leftovers, not
-          Place master, not Alpha.
+          Copy the current FTMO 541163357 book and later terminal tickets onto armed
+          slaves. Not Place master, not Alpha.
         </span>
       </label>
 

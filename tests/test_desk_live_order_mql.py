@@ -16,9 +16,7 @@ def _fill_fn(source: str) -> str:
 
 
 def test_fill_deals_from_history_is_shared() -> None:
-    assert _fill_fn(WSF.read_text(encoding="utf-8")) == _fill_fn(
-        DESK.read_text(encoding="utf-8")
-    )
+    assert _fill_fn(WSF.read_text(encoding="utf-8")) == _fill_fn(DESK.read_text(encoding="utf-8"))
     text = _fill_fn(WSF.read_text(encoding="utf-8"))
     assert "HistorySelectByPosition" in text
     assert "DEAL_ENTRY_OUT_BY" in text
@@ -41,7 +39,7 @@ def test_wsf_live_order_allows_us30_pending() -> None:
 
 def test_desk_live_order_creates_dir_and_falls_back_to_file_common() -> None:
     text = DESK.read_text(encoding="utf-8")
-    assert "FolderCreate(\"mt5_arch\")" in text
+    assert 'FolderCreate("mt5_arch")' in text
     assert "FILE_COMMON" in text
     assert "SymbolIsSynchronized" in text
     assert "ACCOUNT_MARGIN_MODE_RETAIL_NETTING" in text
@@ -65,3 +63,14 @@ def test_desk_live_order_creates_dir_and_falls_back_to_file_common() -> None:
     assert "TRADE_ACTION_REMOVE" in text
     assert "SYMBOL_VOLUME_MAX" in text
     assert "requested volume is not the symbol minimum" not in text
+
+
+def test_desk_order_bridge_allows_gold_and_nas100() -> None:
+    text = (ROOT / "mql5" / "Include" / "DeskOrderBridge.mqh").read_text(encoding="utf-8")
+    assert "DeskOrdIsGold" in text
+    assert "DeskOrdIsNas100" in text
+    assert "DeskOrdSelectGold" in text
+    assert "DeskOrdSelectNas100" in text
+    assert "XAUUSD" in text
+    assert "NAS100" in text
+    assert "GOLD" in text

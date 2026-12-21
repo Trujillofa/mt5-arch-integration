@@ -21,6 +21,7 @@ export function useLiveProbePoll(
   }, [busy, runPoll]);
 
   useEffect(() => {
+    if (!intervalMs || intervalMs <= 0) return;
     const id = window.setInterval(() => {
       if (busyRef.current) return;
       void runRef.current();

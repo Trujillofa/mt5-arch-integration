@@ -11,21 +11,24 @@ import type {
   TradingAccount,
 } from "@/lib/types";
 import { ALPHACAPITAL_LIVE_PENDING } from "@/lib/alphacapital/types";
-import { FUNDEDNEXT_LIVE_PENDING, FUNDEDNEXT_LIVE_SYMBOLS } from "@/lib/fundednext/types";
-import { FORTRADERS_LIVE_PENDING, FORTRADERS_LIVE_SYMBOLS } from "@/lib/fortraders/types";
-import { FUNDINGPIPS_LIVE_PENDING, FUNDINGPIPS_LIVE_SYMBOLS } from "@/lib/fundingpips/types";
-import { NEOMAA_LIVE_PENDING, NEOMAA_LIVE_SYMBOLS } from "@/lib/neomaa/types";
+import { FUNDEDNEXT_LIVE_PENDING } from "@/lib/fundednext/types";
+import { FORTRADERS_LIVE_PENDING } from "@/lib/fortraders/types";
+import { FUNDINGPIPS_LIVE_PENDING } from "@/lib/fundingpips/types";
+import { NEOMAA_LIVE_PENDING } from "@/lib/neomaa/types";
 import { defaultLotsForFirm, defaultLotsForSymbolFirm, liveLotsForFirm } from "@/lib/firms";
 import { FTMO_LIVE_PENDING } from "@/lib/ftmo/types";
 import {
   isAlreadyFlatReason,
   isPendingOrderType,
   isUs30Family,
+  livePathSkipReason,
   liveUs30SlError,
   openSlTpSideError,
+  remapLiveCopySymbol,
+  symbolAllowedForFirm,
 } from "@/lib/live-order/guards";
 import type { LiveBroker, LiveOrderResult, LiveOrderType } from "@/lib/live-order/types";
-import { WSF_LIVE_PENDING, WSF_LIVE_SYMBOLS } from "@/lib/wsf/constants";
+import { WSF_LIVE_PENDING } from "@/lib/wsf/constants";
 import type { BridgeOpenPosition, BridgePendingOrder } from "@/lib/bridge-orders";
 import {
   armedCopyBrokers,
@@ -399,8 +402,8 @@ function resolveOneSlave(
   const levels = applySlTp(settings.reverse, settings.copySlTp, master.sl, master.tp);
 
   if (state.wsfLiveCopy && account.firmId === "wsf") {
-    const liveSymbol = mapped.symbol === "EURUSD" ? "EURUSDc" : mapped.symbol;
-    if (!WSF_LIVE_SYMBOLS.includes(liveSymbol as (typeof WSF_LIVE_SYMBOLS)[number])) {
+    const liveSymbol = remapLiveCopySymbol("wsf", mapped.symbol);
+    if (!symbolAllowedForFirm("wsf", liveSymbol)) {
       return {
         event: {
           ...patchedBase,
@@ -411,7 +414,7 @@ function resolveOneSlave(
           sl: levels.sl,
           tp: levels.tp,
           status: "skipped",
-          reason: "symbol not on WSF live path (EURUSDc only)",
+          reason: livePathSkipReason("wsf"),
         },
       };
     }
@@ -431,8 +434,8 @@ function resolveOneSlave(
   }
 
   if (state.fundednextLiveCopy && account.firmId === "fundednext") {
-    const liveSymbol = mapped.symbol === "EURUSDc" ? "EURUSD" : mapped.symbol;
-    if (!FUNDEDNEXT_LIVE_SYMBOLS.includes(liveSymbol as (typeof FUNDEDNEXT_LIVE_SYMBOLS)[number])) {
+    const liveSymbol = remapLiveCopySymbol("fundednext", mapped.symbol);
+    if (!symbolAllowedForFirm("fundednext", liveSymbol)) {
       return {
         event: {
           ...patchedBase,
@@ -442,7 +445,7 @@ function resolveOneSlave(
           sl: levels.sl,
           tp: levels.tp,
           status: "skipped",
-          reason: "symbol not on FundedNext live path (EURUSD only)",
+          reason: livePathSkipReason("fundednext"),
         },
       };
     }
@@ -476,8 +479,8 @@ function resolveOneSlave(
   }
 
   if (state.fundingpipsLiveCopy && account.firmId === "fundingpips") {
-    const liveSymbol = mapped.symbol === "EURUSDc" ? "EURUSD" : mapped.symbol;
-    if (!FUNDINGPIPS_LIVE_SYMBOLS.includes(liveSymbol as (typeof FUNDINGPIPS_LIVE_SYMBOLS)[number])) {
+    const liveSymbol = remapLiveCopySymbol("fundingpips", mapped.symbol);
+    if (!symbolAllowedForFirm("fundingpips", liveSymbol)) {
       return {
         event: {
           ...patchedBase,
@@ -487,7 +490,7 @@ function resolveOneSlave(
           sl: levels.sl,
           tp: levels.tp,
           status: "skipped",
-          reason: "symbol not on FundingPips live path (EURUSD only)",
+          reason: livePathSkipReason("fundingpips"),
         },
       };
     }
@@ -506,8 +509,8 @@ function resolveOneSlave(
   }
 
   if (state.neomaaLiveCopy && account.firmId === "neomaa") {
-    const liveSymbol = mapped.symbol === "EURUSDc" ? "EURUSD" : mapped.symbol;
-    if (!NEOMAA_LIVE_SYMBOLS.includes(liveSymbol as (typeof NEOMAA_LIVE_SYMBOLS)[number])) {
+    const liveSymbol = remapLiveCopySymbol("neomaa", mapped.symbol);
+    if (!symbolAllowedForFirm("neomaa", liveSymbol)) {
       return {
         event: {
           ...patchedBase,
@@ -517,7 +520,7 @@ function resolveOneSlave(
           sl: levels.sl,
           tp: levels.tp,
           status: "skipped",
-          reason: "symbol not on Neomaa live path (EURUSD only)",
+          reason: livePathSkipReason("neomaa"),
         },
       };
     }
@@ -536,8 +539,8 @@ function resolveOneSlave(
   }
 
   if (state.fortradersLiveCopy && account.firmId === "fortraders") {
-    const liveSymbol = mapped.symbol === "EURUSDc" ? "EURUSD" : mapped.symbol;
-    if (!FORTRADERS_LIVE_SYMBOLS.includes(liveSymbol as (typeof FORTRADERS_LIVE_SYMBOLS)[number])) {
+    const liveSymbol = remapLiveCopySymbol("fortraders", mapped.symbol);
+    if (!symbolAllowedForFirm("fortraders", liveSymbol)) {
       return {
         event: {
           ...patchedBase,
@@ -547,7 +550,7 @@ function resolveOneSlave(
           sl: levels.sl,
           tp: levels.tp,
           status: "skipped",
-          reason: "symbol not on Fortraders live path (EURUSD only)",
+          reason: livePathSkipReason("fortraders"),
         },
       };
     }

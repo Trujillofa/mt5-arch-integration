@@ -37,14 +37,51 @@ export const US30_SELECT_VARIANTS = [
 /** WSF 149736 @ WSFmarkets-Server Market Watch name is DJ30.c (host evidence). */
 export const WSF_US30_PREFERRED = "DJ30.c";
 
+export const GOLD_SELECT_VARIANTS = [
+  "XAUUSD",
+  "XAUUSDc",
+  "GOLD",
+  "XAUUSD.r",
+  "XAUUSDm",
+  "XAUUSD.pro",
+] as const;
+
+export const NAS100_SELECT_VARIANTS = [
+  "NAS100",
+  "NAS100.cash",
+  "NAS100.Cash",
+  "NAS100c",
+  "NAS100.c",
+  "USTEC",
+  "USTEC.c",
+  "US100",
+  "US100.cash",
+  "NDX100",
+  "NASDAQ",
+] as const;
+
 export function normalizeSymbolKey(symbol: string): string {
   return symbol.toUpperCase().replace(/[^A-Z0-9]/g, "");
 }
 
 const US30_KEYS = new Set(US30_SELECT_VARIANTS.map((name) => normalizeSymbolKey(name)));
+const GOLD_KEYS = new Set(GOLD_SELECT_VARIANTS.map((name) => normalizeSymbolKey(name)));
+const NAS100_KEYS = new Set(NAS100_SELECT_VARIANTS.map((name) => normalizeSymbolKey(name)));
 
 export function isUs30Family(symbol: string): boolean {
   return US30_KEYS.has(normalizeSymbolKey(symbol));
+}
+
+export function isGoldFamily(symbol: string): boolean {
+  return GOLD_KEYS.has(normalizeSymbolKey(symbol));
+}
+
+export function isNas100Family(symbol: string): boolean {
+  return NAS100_KEYS.has(normalizeSymbolKey(symbol));
+}
+
+export function isLiveIndexFamily(symbol: string): boolean {
+  return isUs30Family(symbol) || isNas100Family(symbol);
 }
 
 /** SymbolSelect try-list. WSF tries DJ30.c first; other books keep the shared order. */
@@ -74,7 +111,13 @@ export function isSellPending(orderType: string | null | undefined): boolean {
 }
 
 export function ftmoLiveMasterSymbolAllowed(symbol: string): boolean {
-  return symbol === "EURUSD" || symbol === "EURUSDc" || isUs30Family(symbol);
+  return (
+    symbol === "EURUSD" ||
+    symbol === "EURUSDc" ||
+    isUs30Family(symbol) ||
+    isNas100Family(symbol) ||
+    isGoldFamily(symbol)
+  );
 }
 
 export function liveUs30SlError(
@@ -82,9 +125,9 @@ export function liveUs30SlError(
   sl: number | null | undefined,
   live: boolean
 ): string | null {
-  if (!live || !isUs30Family(symbol)) return null;
+  if (!live || !isLiveIndexFamily(symbol)) return null;
   if (sl == null || !Number.isFinite(sl) || sl <= 0) {
-    return "live US30 requires sl > 0";
+    return isNas100Family(symbol) ? "live NAS100 requires sl > 0" : "live US30 requires sl > 0";
   }
   return null;
 }
@@ -136,13 +179,7 @@ export function pendingKind(orderType: string | null | undefined): "limit" | "st
 }
 
 export function us30AllowedForFirm(firmId: string): boolean {
-  return (
-    firmId === "wsf" ||
-    firmId === "ftmo" ||
-    firmId === "fundednext" ||
-    firmId === "fundingpips" ||
-    firmId === "fortraders"
-  );
+  return firmId !== "alphacapital";
 }
 
 export function symbolAllowedForFirm(firmId: string, symbol: string): boolean {
@@ -150,17 +187,26 @@ export function symbolAllowedForFirm(firmId: string, symbol: string): boolean {
   if (firmId === "alphacapital") {
     return symbol === "BTCUSD" || symbol === "BTCUSDc" || symbol === "BTCUSD.r" || symbol === "BTCUSD.pro";
   }
-  if (!us30AllowedForFirm(firmId)) return false;
-  return isUs30Family(symbol);
+  return isUs30Family(symbol) || isNas100Family(symbol) || isGoldFamily(symbol);
 }
 
 export function allowedSymbolHint(firmId: string): string {
   if (firmId === "alphacapital") return "EURUSD/EURUSDc/EURUSD.pro or BTCUSD/BTCUSDc/BTCUSD.r";
-  if (firmId === "neomaa") return "EURUSD/EURUSDc only";
+  return "EURUSD, US30, NAS100, or gold";
+}
+
+export function livePathSkipReason(firmId: string): string {
+  return `symbol not on ${firmId} live path (EURUSD, US30, NAS100, gold)`;
+}
+
+/** WSF Market Watch: EURUSDc and DJ30.c. Other books keep the mapped name. */
+export function remapLiveCopySymbol(firmId: string, mapped: string): string {
   if (firmId === "wsf") {
-    return "EURUSD/EURUSDc or US30 family (DJ30.c, US30, …)";
+    if (mapped === "EURUSD") return "EURUSDc";
+    if (isUs30Family(mapped)) return WSF_US30_PREFERRED;
+    return mapped;
   }
-  return "EURUSD/EURUSDc or US30 family (US30, US30.cash, DJ30, DJ30.c, …)";
+  return mapped === "EURUSDc" ? "EURUSD" : mapped;
 }
 
 /** One-shot chart must already exist in Market Watch. US30 may not. */
@@ -447,8 +493,13 @@ export function parseLiveOrderRequest(input: {
     useVolumeMin = true;
   }
 
-  if (opening && isUs30Family(symbol) && slOpen == null) {
-    return { ok: false, status: 400, stage: "sl", reason: "live US30 requires sl > 0" };
+  if (opening && isLiveIndexFamily(symbol) && slOpen == null) {
+    return {
+      ok: false,
+      status: 400,
+      stage: "sl",
+      reason: isNas100Family(symbol) ? "live NAS100 requires sl > 0" : "live US30 requires sl > 0",
+    };
   }
 
   return {

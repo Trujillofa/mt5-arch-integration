@@ -3,7 +3,7 @@ import {
   FUNDINGPIPS_SCALE,
   planLiveLots,
 } from "@/lib/firms";
-import { isUs30Family } from "@/lib/live-order/guards";
+import { isNas100Family, isUs30Family } from "@/lib/live-order/guards";
 import type { LiveBroker } from "@/lib/live-order/types";
 import type { DeskState } from "@/lib/types";
 
@@ -42,9 +42,11 @@ export function liveUs30SlError(
   liveArmed: boolean
 ): string | null {
   if (!liveArmed) return null;
-  if (!isUs30Family(symbol)) return null;
+  if (!isUs30Family(symbol) && !isNas100Family(symbol)) return null;
   if (sl != null && Number.isFinite(sl) && sl > 0) return null;
-  return "US30 live legs need a stop loss — refusing naked US30";
+  return isNas100Family(symbol)
+    ? "NAS100 live legs need a stop loss — refusing naked NAS100"
+    : "US30 live legs need a stop loss — refusing naked US30";
 }
 
 /** copySlTp must stay on while a live OrderSend path is armed (not Alpha). */

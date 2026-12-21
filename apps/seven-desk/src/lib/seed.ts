@@ -134,7 +134,7 @@ export function seedCopySettings(): CopySettings[] {
       maxSlippagePips: 2,
       copySlTp: true,
       reverse: false,
-      symbolMap: { NAS100: "" },
+      symbolMap: {},
     },
     {
       slaveAccountId: ACCOUNT_IDS.alphacapital,

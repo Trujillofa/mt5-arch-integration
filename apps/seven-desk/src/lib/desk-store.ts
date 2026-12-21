@@ -14,7 +14,6 @@ import {
   placeMasterTrade,
   recordHttpBlotter,
   resolveQueuedCopies,
-  snapshotFollowBaseline,
   applyLiveModify,
   upsertSnapshotPendings,
   upsertSnapshotPositions,
@@ -253,16 +252,6 @@ export function markFollowSlaveCatchup(groupId: string) {
   followSlaveCatchup.add(groupId);
 }
 
-function baselineTicketsAtArm(current: DeskState): Set<number> {
-  const tickets = snapshotFollowBaseline(lastFtmoPositions, lastFtmoPendings);
-  for (const row of current.positions) {
-    if (row.liveBroker === "ftmo" && row.liveOrder && row.liveOrder > 0) {
-      tickets.add(row.liveOrder);
-    }
-  }
-  return tickets;
-}
-
 export function clearFollowSession() {
   followSession = createFollowSession();
   followSlaveCatchup.clear();
@@ -271,7 +260,7 @@ export function clearFollowSession() {
 export function setFtmoFollowTerminal(enabled: boolean) {
   patchDesk((current) => {
     if (enabled) {
-      followSession = createFollowSession(baselineTicketsAtArm(current));
+      followSession = createFollowSession();
       followSlaveCatchup.clear();
     } else {
       followSession = createFollowSession();

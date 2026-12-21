@@ -255,8 +255,14 @@ def test_ftmo_follow_is_session_only() -> None:
     assert "Always false in loadDesk/seed" in types
     assert "followFtmoTerminal" in context
     assert 'row.liveBroker === "ftmo"' in context
-    assert "LIVE_FOLLOW_POLL_MS" in probe
-    assert "followFtmoTerminal" in probe
+    runtime = (DESK / "src" / "components" / "desk" / "ftmo-follow-runtime.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "LIVE_FOLLOW_POLL_MS" in runtime
+    assert "followFtmoTerminal" in runtime
+    assert "followFtmoTerminal" not in probe
+    terminal = (DESK / "src" / "components" / "desk" / "terminal.tsx").read_text(encoding="utf-8")
+    assert "FtmoFollowRuntime" in terminal
     engine = (DESK / "src" / "lib" / "copy-engine.ts").read_text(encoding="utf-8")
     assert "diffFollowTickets" in engine
     assert "placeFollowMasterFill" in engine
@@ -355,7 +361,7 @@ def test_flatten_bar_is_always_visible() -> None:
     assert "SCALP_SL_ATR = 1.0" in (DESK / "src" / "lib" / "live-order" / "atr-stops.ts").read_text(
         encoding="utf-8"
     )
-    assert "FTMO live master is EURUSD or US30 family only." in CONTEXT.read_text(encoding="utf-8")
+    assert "FTMO live master is EURUSD, US30, NAS100, or gold." in CONTEXT.read_text(encoding="utf-8")
     assert "copySlTp must stay on while live copy is armed" in (
         DESK / "src" / "lib" / "copy-fanout.ts"
     ).read_text(encoding="utf-8")

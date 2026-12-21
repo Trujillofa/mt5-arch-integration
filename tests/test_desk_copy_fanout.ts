@@ -125,6 +125,45 @@ const us30Ok = placeMasterTrade(desk, {
 assert.ok(us30Ok.groupId);
 assert.equal(us30Ok.error, undefined);
 
+const goldOk = placeMasterTrade(desk, {
+  symbol: "XAUUSD",
+  side: "buy",
+  lots: 0.01,
+  sl: 2340,
+  tp: 2360,
+  orderType: "market",
+});
+assert.ok(goldOk.groupId);
+assert.equal(goldOk.error, undefined);
+const goldResolved = resolveQueuedCopies(goldOk.state, goldOk.groupId!);
+const goldPending = pendingLiveSlaveEvents(goldResolved, goldOk.groupId!);
+assert.ok(goldPending.some((row) => row.accountId === ACCOUNT_IDS.wsf && row.symbol === "XAUUSD"));
+assert.ok(goldPending.some((row) => row.accountId === ACCOUNT_IDS.fundednext && row.symbol === "XAUUSD"));
+assert.ok(goldPending.some((row) => row.accountId === ACCOUNT_IDS.neomaa && row.symbol === "GOLD"));
+assert.equal(goldPending.every((row) => row.status === "queued"), true);
+
+const nasNaked = placeMasterTrade(desk, {
+  symbol: "NAS100",
+  side: "buy",
+  lots: 0.01,
+  sl: null,
+  tp: null,
+  orderType: "market",
+});
+assert.match(nasNaked.error ?? "", /live NAS100 requires sl/);
+const nasOk = placeMasterTrade(desk, {
+  symbol: "NAS100",
+  side: "buy",
+  lots: 0.01,
+  sl: 19700,
+  tp: 19950,
+  orderType: "market",
+});
+assert.ok(nasOk.groupId);
+const nasResolved = resolveQueuedCopies(nasOk.state, nasOk.groupId!);
+const nasPending = pendingLiveSlaveEvents(nasResolved, nasOk.groupId!);
+assert.ok(nasPending.some((row) => row.accountId === ACCOUNT_IDS.fundingpips && row.symbol === "NAS100"));
+
 const lines = sizeConfirmLines(4, armed, true);
 assert.equal(lines.some((row) => row.id === "ftmo" && row.lots === 4), true);
 assert.equal(lines.some((row) => row.id === "fundednext" && row.lots === 0.4), true);

@@ -5,7 +5,7 @@ export const FUNDINGPIPS_EXPECTED_SERVER = "FundingPips2-SIM";
 export const FUNDINGPIPS_SERVER_NEEDLE = "FundingPips";
 export const FUNDINGPIPS_LIVE_CONFIRM = "FUNDINGPIPS-11669306";
 export const FUNDINGPIPS_LIVE_PENDING = "fundingpips-live-pending";
-export const FUNDINGPIPS_LIVE_SYMBOLS = ["EURUSD"] as const;
+export const FUNDINGPIPS_LIVE_SYMBOLS = ["EURUSD", "US30", "NAS100", "XAUUSD"] as const;
 
 export type FundingPipsConnectionStatus =
   | "connected"

@@ -860,7 +860,7 @@ export function DeskProvider({ children }: { children: React.ReactNode }) {
         return "FTMO live master is armed but FTMO is not the master.";
       }
       if (!ftmoLiveMasterSymbolAllowed(input.symbol)) {
-        return "FTMO live master is EURUSD or US30 family only.";
+        return "FTMO live master is EURUSD, US30, NAS100, or gold.";
       }
       const liveSymbol = input.symbol === "EURUSDc" ? "EURUSD" : input.symbol;
       setBusy(true);

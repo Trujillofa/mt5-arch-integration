@@ -5,6 +5,7 @@ import { AccountStrip } from "@/components/desk/account-strip";
 import { BlotterTable } from "@/components/desk/blotter-table";
 import { CopyPanel } from "@/components/desk/copy-panel";
 import { FlattenBar } from "@/components/desk/flatten-bar";
+import { FtmoFollowRuntime } from "@/components/desk/ftmo-follow-runtime";
 import { ExposurePanel, PositionsPanel } from "@/components/desk/positions-panel";
 import { TradeTicket } from "@/components/desk/trade-ticket";
 import { Button } from "@/components/ui/button";
@@ -48,6 +49,7 @@ export function Terminal() {
 
   return (
     <div className="flex min-h-dvh flex-col pb-[calc(7rem+env(safe-area-inset-bottom))]">
+      <FtmoFollowRuntime />
       <header className="border-b border-foreground/10 bg-card/70 pt-[env(safe-area-inset-top)] backdrop-blur">
         <div className="mx-auto flex w-full flex-col gap-3 px-[max(1rem,env(safe-area-inset-left))] py-3 pr-[max(1rem,env(safe-area-inset-right))] md:flex-row md:items-center md:justify-between">
           <div className="flex items-center gap-3">

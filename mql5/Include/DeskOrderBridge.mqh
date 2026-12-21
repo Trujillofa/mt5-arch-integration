@@ -228,11 +228,71 @@ bool DeskOrdIsUs30(const string symbol)
            u == "DJ30CASH" || u == "DJI30" || u == "WS30");
   }
 
+bool DeskOrdIsGold(const string symbol)
+  {
+   string u = symbol;
+   StringToUpper(u);
+   StringReplace(u, ".", "");
+   StringReplace(u, "_", "");
+   StringReplace(u, "-", "");
+   return (u == "XAUUSD" || u == "XAUUSDC" || u == "XAUUSDR" || u == "XAUUSDM" ||
+           u == "XAUUSDPRO" || u == "GOLD");
+  }
+
+bool DeskOrdIsNas100(const string symbol)
+  {
+   string u = symbol;
+   StringToUpper(u);
+   StringReplace(u, ".", "");
+   StringReplace(u, "_", "");
+   StringReplace(u, "-", "");
+   return (u == "NAS100" || u == "NAS100CASH" || u == "NAS100C" || u == "USTEC" ||
+           u == "USTECC" || u == "US100" || u == "US100CASH" || u == "NDX100" ||
+           u == "NASDAQ");
+  }
+
 bool DeskOrdSelectUs30(string &symbol)
   {
    string variants[] = {"US30","US30.cash","US30.Cash","US30c","US30.c","US30.m",
                         "US30m","US30.r","DJ30","DJ30.c","DJ30c","DJ30.cash",
                         "DJI30","WS30"};
+   if(symbol != "" && SymbolSelect(symbol, true))
+      return true;
+   for(int i = 0; i < ArraySize(variants); i++)
+     {
+      if(variants[i] == symbol)
+         continue;
+      if(SymbolSelect(variants[i], true))
+        {
+         symbol = variants[i];
+         return true;
+        }
+     }
+   return false;
+  }
+
+bool DeskOrdSelectGold(string &symbol)
+  {
+   string variants[] = {"XAUUSD","XAUUSDc","GOLD","XAUUSD.r","XAUUSDm","XAUUSD.pro"};
+   if(symbol != "" && SymbolSelect(symbol, true))
+      return true;
+   for(int i = 0; i < ArraySize(variants); i++)
+     {
+      if(variants[i] == symbol)
+         continue;
+      if(SymbolSelect(variants[i], true))
+        {
+         symbol = variants[i];
+         return true;
+        }
+     }
+   return false;
+  }
+
+bool DeskOrdSelectNas100(string &symbol)
+  {
+   string variants[] = {"NAS100","NAS100.cash","NAS100.Cash","NAS100c","NAS100.c",
+                        "USTEC","USTEC.c","US100","US100.cash","NDX100","NASDAQ"};
    if(symbol != "" && SymbolSelect(symbol, true))
       return true;
    for(int i = 0; i < ArraySize(variants); i++)
@@ -254,7 +314,7 @@ bool DeskOrdSymbolAllowed(const string symbol)
       return true;
    if(StringFind(symbol, "BTCUSD") == 0)
       return true;
-   if(DeskOrdIsUs30(symbol))
+   if(DeskOrdIsUs30(symbol) || DeskOrdIsGold(symbol) || DeskOrdIsNas100(symbol))
       return true;
    return false;
   }
@@ -263,7 +323,7 @@ bool DeskOrdResolveSymbol(string &symbol, const long login, const string server)
   {
    if(!DeskOrdSymbolAllowed(symbol))
      {
-      DeskOrdWriteResult(DeskOrdFail("symbol", "symbol not allowed — EURUSD/EURUSDc/EURUSD.pro, BTCUSD*, or US30 family",
+      DeskOrdWriteResult(DeskOrdFail("symbol", "symbol not allowed — EURUSD, US30, NAS100, gold, or BTCUSD*",
                            login, server, 0, symbol));
       return false;
      }
@@ -273,6 +333,24 @@ bool DeskOrdResolveSymbol(string &symbol, const long login, const string server)
          return true;
       DeskOrdWriteResult(DeskOrdFail("symbol",
                            "US30 family not in catalog — SymbolSelect failed",
+                           login, server, GetLastError(), symbol));
+      return false;
+     }
+   if(DeskOrdIsGold(symbol))
+     {
+      if(DeskOrdSelectGold(symbol))
+         return true;
+      DeskOrdWriteResult(DeskOrdFail("symbol",
+                           "gold not in catalog — SymbolSelect failed",
+                           login, server, GetLastError(), symbol));
+      return false;
+     }
+   if(DeskOrdIsNas100(symbol))
+     {
+      if(DeskOrdSelectNas100(symbol))
+         return true;
+      DeskOrdWriteResult(DeskOrdFail("symbol",
+                           "NAS100 family not in catalog — SymbolSelect failed",
                            login, server, GetLastError(), symbol));
       return false;
      }

@@ -233,6 +233,29 @@ bool IsUs30Family(const string symbol)
            u == "DJ30CASH" || u == "DJI30" || u == "WS30");
   }
 
+bool IsGoldFamily(const string symbol)
+  {
+   string u = symbol;
+   StringToUpper(u);
+   StringReplace(u, ".", "");
+   StringReplace(u, "_", "");
+   StringReplace(u, "-", "");
+   return (u == "XAUUSD" || u == "XAUUSDC" || u == "XAUUSDR" || u == "XAUUSDM" ||
+           u == "XAUUSDPRO" || u == "GOLD");
+  }
+
+bool IsNas100Family(const string symbol)
+  {
+   string u = symbol;
+   StringToUpper(u);
+   StringReplace(u, ".", "");
+   StringReplace(u, "_", "");
+   StringReplace(u, "-", "");
+   return (u == "NAS100" || u == "NAS100CASH" || u == "NAS100C" || u == "USTEC" ||
+           u == "USTECC" || u == "US100" || u == "US100CASH" || u == "NDX100" ||
+           u == "NASDAQ");
+  }
+
 bool SelectUs30Variant(string &symbol)
   {
    string variants[] = {"US30","US30.cash","US30.Cash","US30c","US30.c","US30.m",
@@ -259,7 +282,7 @@ bool SymbolAllowed(const string symbol)
       return true;
    if(StringFind(symbol, "BTCUSD") == 0)
       return true;
-   if(IsUs30Family(symbol))
+   if(IsUs30Family(symbol) || IsGoldFamily(symbol) || IsNas100Family(symbol))
       return true;
    return false;
   }
@@ -268,7 +291,7 @@ bool ResolveSymbol(string &symbol, const long login, const string server)
   {
    if(!SymbolAllowed(symbol))
      {
-      WriteResult(FailJson("symbol", "symbol not allowed — EURUSDc/EURUSD, BTCUSD*, or US30 family",
+      WriteResult(FailJson("symbol", "symbol not allowed — EURUSD, US30, NAS100, gold, or BTCUSD*",
                            login, server, 0, symbol));
       return false;
      }
@@ -278,6 +301,41 @@ bool ResolveSymbol(string &symbol, const long login, const string server)
          return true;
       WriteResult(FailJson("symbol",
                            "US30 family not in catalog — SymbolSelect failed (tried US30, US30.cash, DJ30, DJ30.c, …)",
+                           login, server, GetLastError(), symbol));
+      return false;
+     }
+   if(IsGoldFamily(symbol))
+     {
+      string gvars[] = {"XAUUSD","XAUUSDc","GOLD","XAUUSD.r","XAUUSDm","XAUUSD.pro"};
+      bool gok = (symbol != "" && SymbolSelect(symbol, true));
+      if(!gok)
+        {
+         for(int gi = 0; gi < ArraySize(gvars); gi++)
+           {
+            if(SymbolSelect(gvars[gi], true))
+              { symbol = gvars[gi]; gok = true; break; }
+           }
+        }
+      if(gok) return true;
+      WriteResult(FailJson("symbol", "gold not in catalog — SymbolSelect failed",
+                           login, server, GetLastError(), symbol));
+      return false;
+     }
+   if(IsNas100Family(symbol))
+     {
+      string nvars[] = {"NAS100","NAS100.cash","NAS100.Cash","NAS100c","NAS100.c",
+                        "USTEC","USTEC.c","US100","US100.cash","NDX100","NASDAQ"};
+      bool nok = (symbol != "" && SymbolSelect(symbol, true));
+      if(!nok)
+        {
+         for(int ni = 0; ni < ArraySize(nvars); ni++)
+           {
+            if(SymbolSelect(nvars[ni], true))
+              { symbol = nvars[ni]; nok = true; break; }
+           }
+        }
+      if(nok) return true;
+      WriteResult(FailJson("symbol", "NAS100 family not in catalog — SymbolSelect failed",
                            login, server, GetLastError(), symbol));
       return false;
      }
