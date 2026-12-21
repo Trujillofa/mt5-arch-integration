@@ -1,5 +1,5 @@
 {
-  "_comment": "Single source of truth for Wine MT5 brand install directory names under Program Files. Keys match config/brokers/*.env stems. Exness install dir is unknown (not recorded in-repo) — do not invent an entry; select via WINEPREFIX directly until known.",
+  "_comment": "Single source of truth for Wine MT5 brand install directory names under Program Files. Keys match config/brokers/*.env stems. Exness install dir is unknown (not recorded in-repo) \u2014 do not invent an entry; select via WINEPREFIX directly until known.",
   "vantage": "Vantage International MT5",
   "fpmarkets": "FP Markets MT5 Terminal",
   "wsf": "WSFmarkets MT5 Terminal",
@@ -9,5 +9,62 @@
   "fundingpips": "FundingPips 2 MT5 Terminal",
   "neomaa": "Neomaaa MT5 Terminal",
   "fortraders": "FT Trading MT5 Terminal",
-  "_generic": "MetaTrader 5"
+  "_generic": "MetaTrader 5",
+  "_server_tz_rules": {
+    "_comment": "server wall clock = base_tz local wall + offset_hours (per-date DST); read by mt5_arch.calendar.server_to_utc",
+    "vantage": {
+      "server_tz_rule": {
+        "base_tz": "America/New_York",
+        "offset_hours": 7
+      }
+    },
+    "fpmarkets": {
+      "server_tz_rule": {
+        "base_tz": "America/New_York",
+        "offset_hours": 7
+      }
+    },
+    "wsf": {
+      "server_tz_rule": {
+        "base_tz": "America/New_York",
+        "offset_hours": 7
+      }
+    },
+    "fundednext": {
+      "server_tz_rule": {
+        "base_tz": "America/New_York",
+        "offset_hours": 7
+      }
+    },
+    "ftmo": {
+      "server_tz_rule": {
+        "base_tz": "America/New_York",
+        "offset_hours": 7
+      }
+    },
+    "alphacapital": {
+      "server_tz_rule": {
+        "base_tz": "America/New_York",
+        "offset_hours": 7
+      }
+    },
+    "fundingpips": {
+      "server_tz_rule": {
+        "base_tz": "America/New_York",
+        "offset_hours": 7
+      }
+    },
+    "neomaa": {
+      "server_tz_rule": {
+        "base_tz": "America/New_York",
+        "offset_hours": 7
+      }
+    },
+    "fortraders": {
+      "server_tz_rule": {
+        "base_tz": "America/New_York",
+        "offset_hours": 7
+      }
+    }
+  }
 }
