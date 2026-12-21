@@ -254,7 +254,10 @@ def test_ftmo_follow_is_session_only() -> None:
     assert "ftmoFollowTerminal" not in payload
     assert "Always false in loadDesk/seed" in types
     assert "followFtmoTerminal" in context
-    assert 'row.liveBroker === "ftmo"' in context
+    follow_execute = (DESK / "src" / "lib" / "ftmo" / "follow-execute.ts").read_text(
+        encoding="utf-8"
+    )
+    assert 'row.liveBroker === "ftmo"' in context + follow_execute
     runtime = (DESK / "src" / "components" / "desk" / "ftmo-follow-runtime.tsx").read_text(
         encoding="utf-8"
     )
@@ -305,7 +308,10 @@ def test_fanout_skips_alpha_and_confirms_size() -> None:
     engine = (DESK / "src" / "lib" / "copy-engine.ts").read_text(encoding="utf-8")
     assert 'COPY_FANOUT_SKIP = new Set<LiveBroker>(["alphacapital"])' in fanout
     assert "needsSizeConfirm" in fanout
-    assert "Promise.all" in context
+    # Fan-out dispatches sequentially so a disarm/rearm epoch can stop the
+    # next destination between requests.
+    assert "for (const event of pending)" in context
+    assert "shouldContinue" in context
     assert "masterLotsForGroup" in context
     assert "liveLotsForFirm(broker, masterLots)" in context
     assert "alpha capital is fetch-only — not copied" in engine
@@ -361,7 +367,9 @@ def test_flatten_bar_is_always_visible() -> None:
     assert "SCALP_SL_ATR = 1.0" in (DESK / "src" / "lib" / "live-order" / "atr-stops.ts").read_text(
         encoding="utf-8"
     )
-    assert "FTMO live master is EURUSD, US30, NAS100, or gold." in CONTEXT.read_text(encoding="utf-8")
+    assert "FTMO live master is EURUSD, US30, NAS100, or gold." in CONTEXT.read_text(
+        encoding="utf-8"
+    )
     assert "copySlTp must stay on while live copy is armed" in (
         DESK / "src" / "lib" / "copy-fanout.ts"
     ).read_text(encoding="utf-8")

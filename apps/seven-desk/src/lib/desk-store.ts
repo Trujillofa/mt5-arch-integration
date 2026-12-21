@@ -21,6 +21,10 @@ import {
   type FollowSession,
 } from "@/lib/copy-engine";
 import type { BridgeOpenPosition, BridgePendingOrder } from "@/lib/bridge-orders";
+import {
+  FollowObligationBook,
+  type FollowObligation,
+} from "@/lib/ftmo/follow-reconciliation";
 import type { LiveBroker, LiveOrderResult } from "@/lib/live-order/types";
 import { ACCOUNT_IDS, seedDesk } from "@/lib/seed";
 import { slaveLiveCopyArmed } from "@/lib/copy-fanout";
@@ -40,7 +44,8 @@ let hydrated = false;
 let clientReleased = false;
 const listeners = new Set<() => void>();
 
-let followSession: FollowSession = createFollowSession();
+const followObligations = new FollowObligationBook();
+let followSession: FollowSession = createFollowSession([], [], [], followObligations);
 let followGeneration = 0;
 const followSlaveCatchup = new Set<string>();
 let lastFtmoPositions: BridgeOpenPosition[] = [];
@@ -253,6 +258,11 @@ export function setFollowSession(next: FollowSession) {
   followSession = next;
 }
 
+/** Unresolved per-destination follow obligations for operator display. */
+export function getFollowObligations(): FollowObligation[] {
+  return followObligations.all();
+}
+
 export function takeFollowSlaveCatchup(): string[] {
   const ids = [...followSlaveCatchup];
   followSlaveCatchup.clear();
@@ -265,7 +275,8 @@ export function markFollowSlaveCatchup(groupId: string) {
 
 export function clearFollowSession() {
   bumpFollowGeneration();
-  followSession = createFollowSession();
+  followObligations.clear();
+  followSession = createFollowSession([], [], [], followObligations);
   followSlaveCatchup.clear();
 }
 
@@ -273,8 +284,8 @@ export function setFtmoFollowTerminal(enabled: boolean) {
   patchDesk((current) => {
     bumpFollowGeneration();
     followSession = enabled
-      ? reconstructFollowSession(current.positions)
-      : createFollowSession();
+      ? reconstructFollowSession(current.positions, followObligations)
+      : createFollowSession([], [], [], followObligations);
     followSlaveCatchup.clear();
     return { ...current, ftmoFollowTerminal: enabled };
   });
@@ -404,7 +415,8 @@ export function resetDemo() {
   clearDesk();
   persistError = null;
   bumpFollowGeneration();
-  followSession = createFollowSession();
+  followObligations.clear();
+  followSession = createFollowSession([], [], [], followObligations);
   followSlaveCatchup.clear();
   persist(applyQuoteMarks(seedDesk()));
 }

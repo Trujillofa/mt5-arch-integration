@@ -9,7 +9,7 @@ import { useDesk } from "@/lib/desk-context";
 import { FTMO_LIVE_CONFIRM } from "@/lib/ftmo/types";
 
 export function FtmoLiveFollow() {
-  const { state, setFtmoFollowTerminal } = useDesk();
+  const { state, setFtmoFollowTerminal, followObligations } = useDesk();
   const [ack, setAck] = useState(false);
   const [confirm, setConfirm] = useState("");
 
@@ -97,6 +97,23 @@ export function FtmoLiveFollow() {
       </div>
 
       <p className="text-xs text-muted-foreground">{hint}</p>
+
+      {followObligations.length > 0 ? (
+        <div className="space-y-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-1.5 text-xs text-rose-100">
+          <p className="font-medium">
+            Unresolved follow actions ({followObligations.length}) — reconcile before retry
+          </p>
+          <ul className="space-y-0.5 font-mono">
+            {followObligations.map((row) => (
+              <li key={row.key}>
+                {row.kind} · {row.broker}
+                {row.ticket != null ? ` #${row.ticket}` : ""} · {row.status}
+                {row.reason ? ` — ${row.reason}` : ""}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
     </section>
   );
 }

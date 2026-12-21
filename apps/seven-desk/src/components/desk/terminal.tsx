@@ -38,7 +38,7 @@ function subscribeReady(listener: () => void) {
 }
 
 export function Terminal() {
-  const { hydration, hydrateError, actionError, state, setMaster, resetDemo } =
+  const { hydration, hydrateError, actionError, state, followObligations, setMaster, resetDemo } =
     useDesk();
   const mounted = useSyncExternalStore(subscribeReady, () => clientReady, () => false);
   const master = state.accounts.find((account) => account.id === state.masterId);
@@ -125,6 +125,23 @@ export function Terminal() {
         {actionError ? (
           <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-200">
             {actionError}
+          </div>
+        ) : null}
+
+        {followObligations.length > 0 ? (
+          <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-100">
+            <p className="font-medium">
+              FTMO follow reconciliation pending ({followObligations.length})
+            </p>
+            <ul className="mt-1 space-y-0.5 font-mono text-xs">
+              {followObligations.map((row) => (
+                <li key={row.key}>
+                  {row.kind} · {row.symbol} · {row.broker}
+                  {row.ticket != null ? ` #${row.ticket}` : ""} · {row.status}
+                  {row.reason ? ` — ${row.reason}` : ""}
+                </li>
+              ))}
+            </ul>
           </div>
         ) : null}
 

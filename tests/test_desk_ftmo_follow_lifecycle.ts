@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { parseOpenPositions, parsePendingOrders } from "../apps/seven-desk/src/lib/bridge-orders.ts";
 import {
+  applyFollowMasterLevels,
+  applyLiveModify,
   reconstructFollowSession,
   upsertSnapshotPendings,
   upsertSnapshotPositions,
@@ -10,6 +12,12 @@ import {
   planFtmoFollowPoll,
   runFtmoFollowPoll,
 } from "../apps/seven-desk/src/lib/ftmo/follow-poll.ts";
+import {
+  executeFtmoFollowPlan,
+  type DestinationBrokerSnapshot,
+  type FollowExecutionPort,
+  type FollowOrderRequest,
+} from "../apps/seven-desk/src/lib/ftmo/follow-execute.ts";
 import { planFtmoProbeIngest } from "../apps/seven-desk/src/lib/ftmo/probe-ingest.ts";
 import {
   getFollowGeneration,
@@ -17,7 +25,8 @@ import {
 } from "../apps/seven-desk/src/lib/desk-store.ts";
 import { validateFtmoFollowSnapshot } from "../apps/seven-desk/src/lib/ftmo/snapshot.ts";
 import { ACCOUNT_IDS, seedDesk } from "../apps/seven-desk/src/lib/seed.ts";
-import type { DeskState } from "../apps/seven-desk/src/lib/types.ts";
+import type { LiveBroker, LiveOrderResult } from "../apps/seven-desk/src/lib/live-order/types.ts";
+import type { DeskState, Position } from "../apps/seven-desk/src/lib/types.ts";
 
 const NOW = Date.parse("2026-12-21T12:00:00.000Z");
 
@@ -396,6 +405,526 @@ for (const [label, overrides] of [
   const disarmed = getFollowGeneration();
   assert.ok(armed > before, "arm advances follow generation");
   assert.ok(disarmed > armed, "disarm advances follow generation");
+}
+
+// R01-R10 final acceptance regressions.
+function okResult(): LiveOrderResult {
+  return {
+    ok: true,
+    source: "seven-desk",
+    endpoint: "",
+    requestId: "",
+    stage: "ok",
+    reason: "",
+    login: null,
+    server: null,
+    winePrefix: "",
+    holdMs: 1,
+  };
+}
+
+function failResult(stage: string, reason: string): LiveOrderResult {
+  return { ...okResult(), ok: false, stage, reason };
+}
+
+function reportWithLevels(sl: number, tp: number, empty = false) {
+  return report(
+    empty
+      ? {
+          openPositions: parseOpenPositions({ positions: [] }),
+          pendingOrders: parsePendingOrders({ orders: [] }),
+        }
+      : {
+          openPositions: parseOpenPositions({
+            positions: [
+              {
+                ticket: 42,
+                symbol: "EURUSD",
+                side: "buy",
+                volume: 0.01,
+                open_price: 1.08,
+                stop_loss: sl,
+                take_profit: tp,
+                profit: 0,
+                magic: 0,
+                status: "open",
+              },
+            ],
+          }),
+        }
+  );
+}
+
+function slaveLeg(
+  id: string,
+  broker: LiveBroker,
+  accountId: string,
+  groupId: string,
+  ticket: number,
+  sl: number | null,
+  tp: number | null,
+  opts: { pending?: boolean; symbol?: string; orderType?: Position["orderType"] } = {}
+): Position {
+  return {
+    id,
+    accountId,
+    symbol: opts.symbol ?? "EURUSD",
+    side: "buy",
+    lots: 0.01,
+    entry: 1.08,
+    sl,
+    tp,
+    openedAt: 1,
+    mark: 1.08,
+    pnl: 0,
+    liveBroker: broker,
+    liveOrder: ticket,
+    livePending: opts.pending ?? false,
+    fromSnapshot: true,
+    leftover: false,
+    orderType: opts.orderType ?? (opts.pending ? "buy_limit" : "market"),
+    groupId,
+  };
+}
+
+function deskWithLegs(legs: Position[], levels: { sl?: number | null; tp?: number | null } = {}): DeskState {
+  return {
+    ...deskWithFollowRow(42, { sl: levels.sl ?? 1.0, tp: levels.tp ?? 3.0 }),
+    positions: [
+      ...deskWithFollowRow(42, { sl: levels.sl ?? 1.0, tp: levels.tp ?? 3.0 }).positions,
+      ...legs,
+    ],
+  };
+}
+
+interface FollowHarnessOptions {
+  initialDesk: DeskState;
+  initialSession?: FollowSession;
+  postOrder: (
+    broker: LiveBroker,
+    action: "open" | "close" | "cancel" | "modify",
+    input: FollowOrderRequest
+  ) => Promise<LiveOrderResult>;
+  probeBroker?: (broker: LiveBroker) => Promise<DestinationBrokerSnapshot | null>;
+  armed?: boolean;
+  generation?: number;
+}
+
+function makeFollowHarness(options: FollowHarnessOptions) {
+  let desk = options.initialDesk;
+  let session = options.initialSession ?? reconstructFollowSession(desk.positions);
+  let armed = options.armed ?? true;
+  let generation = options.generation ?? 1;
+  const calls: Array<{ broker: LiveBroker; action: string; input: FollowOrderRequest }> = [];
+  const probeCalls: LiveBroker[] = [];
+  const actionErrors: Array<string | null> = [];
+  const port: FollowExecutionPort = {
+    getDesk: () => desk,
+    getSession: () => session,
+    postOrder: async (broker, action, input) => {
+      calls.push({ broker, action, input });
+      return options.postOrder(broker, action, input);
+    },
+    probeBroker: options.probeBroker
+      ? async (broker) => {
+          probeCalls.push(broker);
+          return options.probeBroker!(broker);
+        }
+      : undefined,
+    placeFollowMaster: () => {},
+    applyFollowTicketFill: () => {},
+    applyFollowLevels: (groupId, sl, tp) => {
+      desk = applyFollowMasterLevels(desk, groupId, sl, tp);
+    },
+    applyPositionModify: (positionId, sl, tp) => {
+      desk = applyLiveModify(desk, positionId, sl, tp);
+    },
+    applyLiveCopyResult: () => {},
+    dropLiveDeskRow: (positionId) => {
+      desk = { ...desk, positions: desk.positions.filter((row) => row.id !== positionId) };
+    },
+    flattenPosition: (positionId) => {
+      desk = { ...desk, positions: desk.positions.filter((row) => row.id !== positionId) };
+      return null;
+    },
+    markLiveCloseFailed: () => {},
+    recordLiveHttpBlotter: () => {},
+    patchDesk: (updater) => {
+      desk = updater(desk);
+    },
+    resolveGroup: () => {},
+    markFollowSlaveCatchup: () => {},
+    takeFollowSlaveCatchup: () => [],
+    fanOutLiveSlaves: async () => {},
+    setActionError: (message) => {
+      actionErrors.push(message);
+    },
+    pendingReasonFor: () => "pending",
+  };
+  async function run(reportValue: unknown) {
+    return runFtmoFollowPoll({
+      fetchReport: async () => reportValue,
+      isArmed: () => armed,
+      getGeneration: () => generation,
+      getDesk: () => desk,
+      getSession: () => session,
+      applyPlan: (plan) => {
+        desk = upsertSnapshotPositions(
+          upsertSnapshotPendings(desk, ACCOUNT_IDS.ftmo, "ftmo", plan.pendings),
+          ACCOUNT_IDS.ftmo,
+          "ftmo",
+          plan.positions
+        );
+        session = plan.diff.next;
+      },
+      executeActions: (plan, isStillArmed) => executeFtmoFollowPlan(plan, isStillArmed, port),
+      nowMs: () => NOW,
+    });
+  }
+  return {
+    get desk() {
+      return desk;
+    },
+    get session() {
+      return session;
+    },
+    get calls() {
+      return calls;
+    },
+    get probeCalls() {
+      return probeCalls;
+    },
+    get actionErrors() {
+      return actionErrors;
+    },
+    setArmed(value: boolean) {
+      armed = value;
+    },
+    bumpGeneration() {
+      generation += 1;
+    },
+    run,
+  };
+}
+
+function row(desk: DeskState, id: string): Position {
+  const found = desk.positions.find((item) => item.id === id);
+  assert.ok(found, `row ${id} present`);
+  return found;
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+// R01/R04/R08: rejected SL modify stays unresolved, preserves the successful
+// destination, and is retried on an identical master snapshot.
+{
+  let failOnce = true;
+  const h = makeFollowHarness({
+    initialDesk: deskWithLegs([
+      slaveLeg("leg_wsf", "wsf", ACCOUNT_IDS.wsf, "grp_follow_42", 742, 1.0, 3.0),
+      slaveLeg("leg_fn", "fundednext", ACCOUNT_IDS.fundednext, "grp_follow_42", 842, 1.0, 3.0),
+    ]),
+    postOrder: async (broker) => {
+      if (broker === "wsf" && failOnce) {
+        failOnce = false;
+        return failResult("modify", "R01 slave rejected modify");
+      }
+      return okResult();
+    },
+  });
+  const first = await h.run(reportWithLevels(1.1, 3.0));
+  assert.equal(first.status, "ok", "R01 first poll ok");
+  assert.equal(h.calls.length, 2, "R01 both destinations attempted");
+  const wsfObligation = h.session.obligations.get("modify:leg_wsf");
+  assert.ok(wsfObligation, "R01 rejected destination remains unresolved");
+  assert.equal(wsfObligation?.status, "rejected", "R01 status rejected");
+  assert.equal(row(h.desk, "leg_fn").sl, 1.1, "R04 successful destination keeps desired SL");
+  assert.equal(row(h.desk, "leg_wsf").sl, 1.0, "R01 failed destination keeps confirmed levels");
+  assert.equal(h.session.obligations.get("modify:leg_fn"), undefined, "R04 successful resolved");
+
+  const second = await h.run(reportWithLevels(1.1, 3.0));
+  assert.equal(second.status, "ok", "R01 second poll ok");
+  assert.equal(h.calls.length, 3, "R08 identical snapshot detects outstanding obligation");
+  assert.equal(h.calls[2]?.broker, "wsf", "R04 retries only failed destination");
+  assert.equal(h.calls[2]?.action, "modify");
+  assert.equal(row(h.desk, "leg_wsf").sl, 1.1, "R01 retry applies desired SL");
+  assert.equal(row(h.desk, "leg_fn").sl, 1.1, "R04 successful destination preserved");
+  assert.equal(h.session.obligations.all().length, 0, "R01 obligation resolved after retry");
+}
+{
+  let failOnce = true;
+  const h = makeFollowHarness({
+    initialDesk: deskWithLegs([
+      slaveLeg("leg_wsf", "wsf", ACCOUNT_IDS.wsf, "grp_follow_42", 742, 1.0, 3.0),
+    ]),
+    postOrder: async () => {
+      if (failOnce) {
+        failOnce = false;
+        return failResult("modify", "R02 TP rejected");
+      }
+      return okResult();
+    },
+  });
+  await h.run(reportWithLevels(1.0, 3.5));
+  assert.equal(h.session.obligations.get("modify:leg_wsf")?.desiredTp, 3.5, "R02 TP obligation stored");
+  assert.equal(row(h.desk, "leg_wsf").tp, 3.0, "R02 failed TP keeps old destination TP");
+  await h.run(reportWithLevels(1.0, 3.5));
+  assert.equal(h.calls.length, 2, "R02 identical snapshot retries TP");
+  assert.equal(row(h.desk, "leg_wsf").tp, 3.5, "R02 retry confirms TP");
+  assert.equal(h.session.obligations.all().length, 0, "R02 obligation cleared");
+}
+
+// R03: timeout requires destination reconciliation before retry.
+{
+  let firstTimedOut = false;
+  const probeSnapshots: Array<DestinationBrokerSnapshot | null> = [];
+  let probeIndex = 0;
+  const h = makeFollowHarness({
+    initialDesk: deskWithLegs([
+      slaveLeg("leg_wsf", "wsf", ACCOUNT_IDS.wsf, "grp_follow_42", 742, 1.0, 3.0),
+    ]),
+    postOrder: async () => {
+      if (!firstTimedOut) {
+        firstTimedOut = true;
+        return failResult("timeout", "client deadline — no response");
+      }
+      return okResult();
+    },
+    probeBroker: async () => probeSnapshots[probeIndex++] ?? null,
+  });
+  await h.run(reportWithLevels(1.1, 3.0));
+  assert.equal(h.calls.length, 1, "R03 first attempt dispatched");
+  assert.equal(h.session.obligations.get("modify:leg_wsf")?.status, "timeout", "R03 timeout recorded");
+
+  // Probe unavailable → must not retry.
+  probeSnapshots.push(null);
+  await h.run(reportWithLevels(1.1, 3.0));
+  assert.equal(h.calls.length, 1, "R03 no blind retry while probe unavailable");
+  assert.equal(h.session.obligations.get("modify:leg_wsf")?.status, "timeout", "R03 timeout retained");
+
+  // Probe shows old levels → destination still needs modify → safe to retry.
+  probeSnapshots.push({
+    positions: parseOpenPositions({
+      positions: [
+        { ticket: 742, symbol: "EURUSD", side: "buy", volume: 0.01, open_price: 1.08, stop_loss: 1.0, take_profit: 3.0, profit: 0, magic: 0, status: "open" },
+      ],
+    }),
+    pendings: [],
+  });
+  await h.run(reportWithLevels(1.1, 3.0));
+  assert.equal(h.probeCalls.length, 2, "R03 reconciled before retry");
+  assert.equal(h.calls.length, 2, "R03 retried after reconciliation");
+  assert.equal(row(h.desk, "leg_wsf").sl, 1.1, "R03 retry confirmed");
+  assert.equal(h.session.obligations.all().length, 0, "R03 obligation resolved");
+
+  // Timeout whose probe already confirms desired levels resolves without resending.
+  let timeoutAgain = true;
+  const h2 = makeFollowHarness({
+    initialDesk: deskWithLegs([
+      slaveLeg("leg_wsf", "wsf", ACCOUNT_IDS.wsf, "grp_follow_42", 742, 1.0, 3.0),
+    ]),
+    postOrder: async () => {
+      if (timeoutAgain) {
+        timeoutAgain = false;
+        return failResult("timeout", "client deadline");
+      }
+      return okResult();
+    },
+    probeBroker: async () => ({
+      positions: parseOpenPositions({
+        positions: [
+          { ticket: 742, symbol: "EURUSD", side: "buy", volume: 0.01, open_price: 1.08, stop_loss: 1.1, take_profit: 3.0, profit: 0, magic: 0, status: "open" },
+        ],
+      }),
+      pendings: [],
+    }),
+  });
+  await h2.run(reportWithLevels(1.1, 3.0));
+  assert.equal(h2.calls.length, 1, "R03 timeout dispatched once");
+  await h2.run(reportWithLevels(1.1, 3.0));
+  assert.equal(h2.calls.length, 1, "R03 confirmed-on-broker timeout is not resent");
+  assert.equal(row(h2.desk, "leg_wsf").sl, 1.1, "R03 confirmed broker state applied locally");
+  assert.equal(h2.session.obligations.all().length, 0, "R03 confirmed timeout resolved");
+}
+
+// R05: failed slave close keeps the managed relationship recoverable.
+{
+  let failWsf = true;
+  const h = makeFollowHarness({
+    initialDesk: deskWithLegs([
+      slaveLeg("leg_wsf", "wsf", ACCOUNT_IDS.wsf, "grp_follow_42", 742, 1.0, 3.0),
+      slaveLeg("leg_fn", "fundednext", ACCOUNT_IDS.fundednext, "grp_follow_42", 842, 1.0, 3.0),
+    ]),
+    postOrder: async (broker, action) => {
+      if (broker === "wsf" && action === "close" && failWsf) {
+        failWsf = false;
+        return failResult("close", "R05 close rejected");
+      }
+      return okResult();
+    },
+  });
+  const emptyReport = reportWithLevels(1.0, 3.0, true);
+  const first = await h.run(emptyReport);
+  assert.equal(first.status, "ok", "R05 first close poll ok");
+  assert.ok(h.desk.positions.some((r) => r.id === "leg_wsf"), "R05 failed close keeps desk row");
+  assert.ok(!h.desk.positions.some((r) => r.id === "leg_fn"), "R05 successful close drops row");
+  const closeObligation = h.session.obligations.get("close:leg_wsf");
+  assert.equal(closeObligation?.status, "rejected", "R05 failed close remains unresolved");
+  assert.equal(h.session.obligations.get("close:leg_fn"), undefined, "R05 successful close resolved");
+
+  const second = await h.run(emptyReport);
+  assert.equal(second.status, "ok", "R05 recovery poll ok");
+  assert.equal(h.calls.filter((c) => c.action === "close").length, 3, "R05 retries only failed close");
+  assert.ok(!h.desk.positions.some((r) => r.id === "leg_wsf"), "R05 retry drops failed row");
+  assert.equal(h.session.obligations.all().length, 0, "R05 obligation resolved");
+  assert.ok(!h.session.followGroups.has(42), "R05 follow relationship cleared after confirmed close");
+}
+
+// R06/R07: disarm and disarm/rearm during the first destination request
+// prevent any subsequent dispatch and invalidate the old generation.
+for (const [label, rearm] of [
+  ["R06", false],
+  ["R07", true],
+] as const) {
+  const first = deferred<LiveOrderResult>();
+  const started = deferred<void>();
+  const h = makeFollowHarness({
+    initialDesk: deskWithLegs([
+      slaveLeg("leg_wsf", "wsf", ACCOUNT_IDS.wsf, "grp_follow_42", 742, 1.0, 3.0),
+      slaveLeg("leg_fn", "fundednext", ACCOUNT_IDS.fundednext, "grp_follow_42", 842, 1.0, 3.0),
+    ]),
+    postOrder: async () => {
+      started.resolve();
+      return first.promise;
+    },
+  });
+  const runPromise = h.run(reportWithLevels(1.1, 3.0));
+  await started.promise;
+  assert.equal(h.calls.length, 1, `${label} first request in flight`);
+  h.setArmed(false);
+  h.bumpGeneration();
+  if (rearm) {
+    h.setArmed(true);
+    h.bumpGeneration();
+  }
+  first.resolve(okResult());
+  const result = await runPromise;
+  assert.equal(result.status, "disarmed", `${label} old generation cannot finish`);
+  assert.equal(h.calls.length, 1, `${label} no subsequent destination dispatch`);
+  assert.equal(row(h.desk, "leg_fn").sl, 1.0, `${label} second destination untouched`);
+  assert.equal(row(h.desk, "leg_wsf").sl, 1.1, `${label} submitted request result recorded`);
+
+  // After a fresh armed poll the untouched destination is still reconcilable.
+  if (rearm) {
+    const next = await h.run(reportWithLevels(1.1, 3.0));
+    assert.equal(next.status, "ok", "R07 fresh poll can reconcile after rearm");
+    assert.equal(h.calls.length, 2, "R07 remaining destination dispatched under new generation");
+    assert.equal(h.calls[1]?.broker, "fundednext");
+    assert.equal(row(h.desk, "leg_fn").sl, 1.1, "R07 second destination reconciled");
+  }
+}
+
+// R06b: disarm during the first close request preserves the other destination
+// obligation and dispatches no second close until a fresh armed poll.
+{
+  const first = deferred<LiveOrderResult>();
+  const started = deferred<void>();
+  let firstClose = true;
+  const h = makeFollowHarness({
+    initialDesk: deskWithLegs([
+      slaveLeg("leg_wsf", "wsf", ACCOUNT_IDS.wsf, "grp_follow_42", 742, 1.0, 3.0),
+      slaveLeg("leg_fn", "fundednext", ACCOUNT_IDS.fundednext, "grp_follow_42", 842, 1.0, 3.0),
+    ]),
+    postOrder: async () => {
+      if (firstClose) {
+        firstClose = false;
+        started.resolve();
+        return first.promise;
+      }
+      return okResult();
+    },
+  });
+  const emptyReport = reportWithLevels(1.0, 3.0, true);
+  const runPromise = h.run(emptyReport);
+  await started.promise;
+  h.setArmed(false);
+  h.bumpGeneration();
+  first.resolve(okResult());
+  await runPromise;
+  assert.equal(h.calls.length, 1, "R06b no second close dispatch after disarm");
+  assert.ok(!h.desk.positions.some((r) => r.id === "leg_wsf"), "R06b first close confirmed");
+  assert.ok(h.desk.positions.some((r) => r.id === "leg_fn"), "R06b second row kept");
+  const queued = [...h.session.obligations.all()].find((row) => row.positionId === "leg_fn");
+  assert.equal(queued?.status, "queued", "R06b unsubmitted close preserved as unresolved");
+
+  h.setArmed(true);
+  h.bumpGeneration();
+  const next = await h.run(emptyReport);
+  assert.equal(next.status, "ok", "R06b fresh armed poll closes remaining");
+  assert.equal(h.calls.length, 2, "R06b second close dispatched once");
+  assert.ok(!h.desk.positions.some((r) => r.id === "leg_fn"), "R06b second row closed");
+}
+
+// R03b: timed-out close reconciles destination state before retrying.
+{
+  let probeMode: "none" | "present" | "absent" = "none";
+  const h = makeFollowHarness({
+    initialDesk: deskWithLegs([
+      slaveLeg("leg_wsf", "wsf", ACCOUNT_IDS.wsf, "grp_follow_42", 742, 1.0, 3.0),
+    ]),
+    postOrder: async () => failResult("timeout", "close deadline"),
+    probeBroker: async () => {
+      if (probeMode === "none") return null;
+      if (probeMode === "present") {
+        return {
+          positions: parseOpenPositions({
+            positions: [
+              { ticket: 742, symbol: "EURUSD", side: "buy", volume: 0.01, open_price: 1.08, stop_loss: 1.0, take_profit: 3.0, profit: 0, magic: 0, status: "open" },
+            ],
+          }),
+          pendings: [],
+        };
+      }
+      return { positions: [], pendings: [] };
+    },
+  });
+  const emptyReport = reportWithLevels(1.0, 3.0, true);
+  await h.run(emptyReport);
+  assert.equal(h.calls.length, 1, "R03b close timeout dispatched");
+  assert.equal(h.session.obligations.get("close:leg_wsf")?.status, "timeout", "R03b close timeout stored");
+  await h.run(emptyReport);
+  assert.equal(h.calls.length, 1, "R03b no close retry while probe unavailable");
+  probeMode = "present";
+  await h.run(emptyReport);
+  assert.equal(h.calls.length, 2, "R03b close retried when destination still open");
+  assert.ok(h.desk.positions.some((r) => r.id === "leg_wsf"), "R03b row kept after failed retry");
+  assert.equal(h.session.obligations.get("close:leg_wsf")?.status, "timeout", "R03b timeout retained");
+  probeMode = "absent";
+  await h.run(emptyReport);
+  assert.equal(h.calls.length, 2, "R03b confirmed-absent timeout is not resent");
+  assert.ok(!h.desk.positions.some((r) => r.id === "leg_wsf"), "R03b confirmed flat drops row");
+  assert.equal(h.session.obligations.all().length, 0, "R03b close timeout resolved");
+}
+
+// Rearm reconstruction stages modify obligations for lagging destination legs
+// and preserves rejected/timeout records.
+{
+  const desk = deskWithLegs(
+    [slaveLeg("leg_wsf", "wsf", ACCOUNT_IDS.wsf, "grp_follow_42", 742, 1.0, 3.0)],
+    { sl: 1.1, tp: 3.0 }
+  );
+  const book = reconstructFollowSession(desk.positions).obligations;
+  const rearmSession = reconstructFollowSession(desk.positions, book);
+  const staged = rearmSession.obligations.get("modify:leg_wsf");
+  assert.equal(staged?.status, "queued", "rearm stages lagging destination modify");
+  assert.equal(staged?.desiredSl, 1.1, "rearm desired SL from master row");
+  assert.equal(staged?.confirmedSl, 1.0, "rearm confirmed SL from slave row");
 }
 
 console.log("test_desk_ftmo_follow_lifecycle ok");

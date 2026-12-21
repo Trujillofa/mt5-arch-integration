@@ -100,5 +100,6 @@ export async function runFtmoFollowPoll(
   deps.applyPlan(planned.plan);
   if (!isCurrentSession()) return { status: "disarmed" };
   await deps.executeActions(planned.plan, isCurrentSession);
+  if (!isCurrentSession()) return { status: "disarmed" };
   return { status: "ok", actions: planned.plan.diff.actions.length };
 }
