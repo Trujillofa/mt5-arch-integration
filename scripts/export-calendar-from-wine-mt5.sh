@@ -90,6 +90,7 @@ fi
 OUT_DIR="$MT5_DIR/MQL5/Files/mt5_arch/calendar"
 mkdir -p "$OUT_DIR"
 RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+CONFIG_NAME="export_calendar_${RUN_ID}.ini"
 EXPORT_MARK_START="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 PRE_EXPORT_EPOCH=$(date +%s)
 PRE_EXPORT_EPOCH=$((PRE_EXPORT_EPOCH - 1))
@@ -121,13 +122,13 @@ challenge = {
 print("challenge", run_id, broker)
 PY
 
-python3 - "$MT5_DIR" "$OUT_DIR" "$LOGIN" "$SERVER" "$BROKER" "$COUNTRIES" "$FROM_DATE" "$TO_DATE" "$MIN_IMPORTANCE" "$MAXBARS" <<'PY'
+python3 - "$MT5_DIR" "$OUT_DIR" "$LOGIN" "$SERVER" "$BROKER" "$COUNTRIES" "$FROM_DATE" "$TO_DATE" "$MIN_IMPORTANCE" "$MAXBARS" "$CONFIG_NAME" <<'PY'
 import sys
 from pathlib import Path
 
 mt5 = Path(sys.argv[1])
 out_dir = sys.argv[2]
-login, server, broker, countries, from_date, to_date, min_importance, maxbars = sys.argv[3:11]
+login, server, broker, countries, from_date, to_date, min_importance, maxbars, config_name = sys.argv[3:12]
 text = f"""[Common]
 Login={login}
 Server={server}
@@ -148,7 +149,7 @@ Period=H1
 ScriptParameters=ExportEconomicCalendar.set
 ShutdownTerminal=1
 """.replace("\n", "\r\n")
-(mt5 / "export_calendar.ini").write_bytes(text.encode("ascii"))
+(mt5 / config_name).write_bytes(text.encode("ascii"))
 
 set_body = f"""InpBroker={broker}
 InpCountries={countries}
@@ -169,19 +170,20 @@ print("ini/set ok")
 PY
 
 info "Running calendar export (timeout ${TIMEOUT_S}s) run_id=$RUN_ID ..."
+RUN_START_TICKS="$(exporter_run_start_ticks)"
 cd "$MT5_DIR"
 export WINEDEBUG=-all WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-d3d11=b;d3d12=b;dxgi=b}"
 set +e
 export_no_xi2_preload
-timeout "$TIMEOUT_S" wine ./terminal64.exe /portable /config:export_calendar.ini
+timeout "$TIMEOUT_S" wine ./terminal64.exe /portable "/config:${CONFIG_NAME}"
 rc=$?
 set -e
 info "wine exit_code=$rc"
-exporter_cleanup_own_terminals "$WINEPREFIX" "$PRE_EXPORT_PIDS" "export_calendar.ini" || true
+exporter_cleanup_own_terminals "$WINEPREFIX" "$PRE_EXPORT_PIDS" "$CONFIG_NAME" "$RUN_START_TICKS"
 EXPORT_MARK_END="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 python3 - "$OUT_DIR" "$REPO_ROOT" "$RUN_ID" "$LOGIN" "$SERVER" "$BROKER" "$WINEPREFIX" "$MT5_DIR" "$PRE_EXPORT_EPOCH" "$rc" "$EXPORT_MARK_START" "$EXPORT_MARK_END" <<'PY'
-import hashlib, json, sys
+import csv, hashlib, io, json, sys
 from pathlib import Path
 
 (out_dir, repo_root, run_id, login, server, broker, wineprefix, mt5_dir,
@@ -215,11 +217,11 @@ if complete:
         errs.append("clock_rule_mismatch")
     if complete.get("clock_rule_version") != 1:
         errs.append("clock_rule_version_mismatch")
-    if complete.get("failed_queries") not in (0, None):
+    if complete.get("failed_queries") != 0:
         errs.append("complete_failed_queries")
-    if complete.get("metadata_missing") not in (0, None):
+    if complete.get("metadata_missing") != 0:
         errs.append("complete_metadata_missing")
-    if complete.get("countries_missing"):
+    if complete.get("countries_missing") != []:
         errs.append("complete_countries_missing")
     if not complete.get("ok"):
         errs.append("complete_ok_false")
@@ -227,10 +229,10 @@ if complete:
         errs.append("complete_not_connected")
     if complete.get("run_id") != run_id:
         errs.append("run_id_mismatch")
-    if not complete.get("account_login"):
-        errs.append("complete_missing_account_login")
-    if not complete.get("account_server"):
-        errs.append("complete_missing_account_server")
+    if str(complete.get("account_login")) != str(login):
+        errs.append("account_login_mismatch")
+    if complete.get("account_server") != server:
+        errs.append("account_server_mismatch")
     if complete.get("broker") != broker:
         errs.append("complete_broker_mismatch")
     if "challenge_echo" not in complete:
@@ -271,12 +273,13 @@ else:
     if complete.get("csv_sha256") != sha:
         errs.append("csv_sha256_mismatch")
     try:
-        csv_lines = csv_path.read_text(encoding="utf-8-sig").splitlines()
-    except UnicodeDecodeError as exc:
-        errs.append(f"csv_utf8_error:{exc}")
-        csv_lines = []
-    if csv_lines:
-        header = csv_lines[0]
+        csv_text = csv_path.read_text(encoding="utf-8-sig")
+        csv_records = list(csv.reader(io.StringIO(csv_text, newline="")))
+    except (UnicodeDecodeError, csv.Error) as exc:
+        errs.append(f"csv_parse_error:{exc}")
+        csv_records = []
+    if csv_records:
+        header = ",".join(csv_records[0])
         expected_header = (
             "value_id,event_id,event_code,event_name,country_code,currency,importance,"
             "event_type,sector,frequency,time_mode,unit,multiplier,digits,time_server,"
@@ -284,9 +287,13 @@ else:
         )
         if header != expected_header:
             errs.append(f"csv_header_mismatch:{header!r}")
-        data_rows = sum(1 for line in csv_lines[1:] if line.strip())
-        if isinstance(complete.get("rows"), int) and data_rows != complete["rows"]:
-            errs.append(f"csv_row_count_mismatch:{data_rows}!={complete['rows']}")
+        data_records = [
+            row for row in csv_records[1:] if row and any(cell.strip() for cell in row)
+        ]
+        if any(len(row) != len(csv_records[0]) for row in data_records):
+            errs.append("csv_row_width_mismatch")
+        if isinstance(complete.get("rows"), int) and len(data_records) != complete["rows"]:
+            errs.append(f"csv_row_count_mismatch:{len(data_records)}!={complete['rows']}")
     else:
         errs.append("csv_empty")
 
@@ -299,7 +306,7 @@ broker_dir = results_dir / broker
 manifest_dir = results_dir / "manifests"
 broker_dir.mkdir(parents=True, exist_ok=True)
 manifest_dir.mkdir(parents=True, exist_ok=True)
-dest_csv = broker_dir / csv_path.name
+dest_csv = broker_dir / f"{csv_path.stem}_{run_id}{csv_path.suffix}"
 tmp_csv = dest_csv.with_name(f".{dest_csv.name}.{run_id}.tmp")
 tmp_csv.write_bytes(csv_path.read_bytes())
 tmp_csv.replace(dest_csv)
@@ -316,6 +323,8 @@ manifest.update({
     "wine_exit_code": rc,
     "export_started_utc": started,
     "export_finished_utc": finished,
+    "source_csv_file": complete.get("csv_file"),
+    "csv_file": dest_csv.name,
     "csv_path": str(csv_path),
     "csv_copy": str(dest_csv),
     "csv_sha256": sha,

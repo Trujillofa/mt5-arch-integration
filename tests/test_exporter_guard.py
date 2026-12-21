@@ -67,3 +67,32 @@ def test_pids_returns_empty_for_missing_proc(tmp_path: Path, monkeypatch, capsys
     monkeypatch.setenv("MT5_EXPORTER_PROC_ROOT", str(tmp_path / "missing"))
     assert guard.main(["pids", "/tmp/p"]) == 0
     assert capsys.readouterr().out.strip() == ""
+
+
+def test_uncertain_terminal_identity_fails_closed(tmp_path: Path, monkeypatch, capsys) -> None:
+    proc = tmp_path / "proc"
+    pdir = proc / "501"
+    pdir.mkdir(parents=True)
+    (pdir / "cmdline").write_bytes(b"/wine/terminal64.exe\x00/portable\x00")
+    # environ intentionally missing -> unreadable identity
+    monkeypatch.setenv("MT5_EXPORTER_PROC_ROOT", str(proc))
+    assert guard.main(["check", "/tmp/p"]) == 4
+    assert "uncertain" in capsys.readouterr().err
+    assert guard.main(["pids", "/tmp/p"]) == 4
+
+
+def test_cleanup_filters_exclude_marker_and_starttime(tmp_path: Path, monkeypatch, capsys) -> None:
+    proc = tmp_path / "proc"
+    _fake_proc(proc, 601, "/tmp/p", "/wine/terminal64.exe /config:run-123.ini", starttime=100)
+    _fake_proc(proc, 602, "/tmp/p", "/wine/terminal64.exe /config:run-123.ini", starttime=900)
+    monkeypatch.setenv("MT5_EXPORTER_PROC_ROOT", str(proc))
+    # 601 excluded; 602 older than min-starttime -> nothing cleaned (no kill attempted).
+    assert guard.main(
+        ["cleanup", "/tmp/p", "--exclude", "601", "--marker", "run-123.ini", "--min-starttime", "950"]
+    ) == 0
+    assert capsys.readouterr().out.strip() == "cleanup_none"
+
+
+def test_scan_ignores_missing_proc_root(tmp_path: Path) -> None:
+    scan = guard.scan_prefix("/tmp/p", proc_root=tmp_path / "missing")
+    assert scan == {"terminals": [], "uncertain": []}

@@ -69,6 +69,8 @@ class ServerClockRule:
     base_tz: str
     offset_hours: int
     status: ClockRuleStatus = "unverified"
+    evidence: str | None = None
+    rule_version: int = 1
 
 
 class CalendarValue(BaseModel):
@@ -300,10 +302,24 @@ def load_server_clock_rules(path: Path | None = None) -> dict[str, ServerClockRu
             raise ServerClockError(
                 f"broker {broker!r}: unknown base timezone {tz_name!r}"
             ) from exc
+        evidence = None
+        rule_version = 1
+        raw_rule = raw
+        if isinstance(raw, dict):
+            if isinstance(raw.get("server_tz_rule"), dict):
+                raw_rule = raw["server_tz_rule"]
+            candidate_evidence = raw_rule.get("evidence") or raw_rule.get("evidence_id")
+            if isinstance(candidate_evidence, str) and candidate_evidence.strip():
+                evidence = candidate_evidence.strip()
+            candidate_version = raw_rule.get("rule_version", 1)
+            if isinstance(candidate_version, int) and not isinstance(candidate_version, bool):
+                rule_version = candidate_version
         rules[broker.strip().lower()] = ServerClockRule(
             base_tz=tz_name,
             offset_hours=offset_hours,
             status=_parse_clock_rule_status(broker, raw),
+            evidence=evidence,
+            rule_version=rule_version,
         )
     return rules
 

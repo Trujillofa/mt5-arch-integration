@@ -224,3 +224,19 @@ def test_clock_rule_statuses_gate_research(tmp_path: Path) -> None:
         server_to_utc(datetime(2026, 1, 9, 15, 30), "vantage", rules_path=_rules("contradictory"))
     with pytest.raises(ServerClockError, match="invalid clock rule status"):
         load_server_clock_rules(_rules("bogus"))
+
+
+def test_clock_rule_evidence_identity_is_preserved(tmp_path: Path) -> None:
+    from mt5_arch.calendar import load_server_clock_rules
+
+    p = tmp_path / "rules.json"
+    p.write_text(
+        '{"_server_tz_rules":{"vantage":{"server_tz_rule":'
+        '{"base_tz":"America/New_York","offset_hours":7,"status":"verified",'
+        '"evidence":"lag-zero-2026-12-01","rule_version":2}}}}',
+        encoding="utf-8",
+    )
+    rule = load_server_clock_rules(p)["vantage"]
+    assert rule.status == "verified"
+    assert rule.evidence == "lag-zero-2026-12-01"
+    assert rule.rule_version == 2
