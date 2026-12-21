@@ -1027,6 +1027,7 @@ export function placeLiveMasterFill(
     liveOrder: result.order,
     livePending: pending,
     leftover: false,
+    followOrigin: false,
     orderType,
     groupId,
   };
@@ -1380,6 +1381,23 @@ function cloneFollowSession(session: FollowSession): FollowSession {
     followGroups: new Map(session.followGroups),
     pendingToGroup: new Map(session.pendingToGroup),
   };
+}
+
+/** Rebuild follow identities from persisted desk rows after disarm/rearm. */
+export function reconstructFollowSession(deskPositions: Position[]): FollowSession {
+  const followGroups = new Map<number, string>();
+  const pendingToGroup = new Map<number, string>();
+  for (const row of deskPositions) {
+    if (row.liveBroker !== "ftmo") continue;
+    if (row.leftover === true) continue;
+    if (row.followOrigin === false) continue;
+    if (!row.groupId || row.liveOrder == null || row.liveOrder <= 0) continue;
+    followGroups.set(row.liveOrder, row.groupId);
+    if (row.livePending) {
+      pendingToGroup.set(row.liveOrder, row.groupId);
+    }
+  }
+  return createFollowSession([], followGroups.entries(), pendingToGroup.entries());
 }
 
 function followLevel(value: number | null | undefined): number | null {

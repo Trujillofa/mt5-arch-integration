@@ -22,9 +22,11 @@ export function FtmoLiveFollow() {
     if (armed) {
       return "Armed. Current FTMO tickets and new terminal tickets copy to armed slaves. Closes and later SL/TP edits follow. Refresh turns this off.";
     }
-    if (!ack) return "Tick the acknowledgement. New terminal tickets copy live onto armed slaves.";
+    if (!ack) {
+      return "Tick the acknowledgement. Current FTMO positions and pending orders plus later terminal tickets copy live onto armed slaves.";
+    }
     if (confirm !== FTMO_LIVE_CONFIRM) return `Type ${FTMO_LIVE_CONFIRM} exactly.`;
-    return "Enable the switch to follow new FTMO terminal tickets.";
+    return "Enable the switch to copy the current FTMO book and later terminal tickets.";
   }, [armed, ack, confirm, ftmoIsMaster]);
 
   function onToggle(value: boolean) {
@@ -63,8 +65,8 @@ export function FtmoLiveFollow() {
           }}
         />
         <span>
-          Copy the current FTMO 541163357 book and later terminal tickets onto armed
-          slaves. Not Place master, not Alpha.
+          Copy the current FTMO 541163357 positions and pending orders plus later terminal
+          tickets onto armed slaves. Not Place master, not Alpha.
         </span>
       </label>
 

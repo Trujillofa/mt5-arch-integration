@@ -6,6 +6,7 @@ import {
   applyWsfLiveFill,
   closePosition,
   createFollowSession,
+  reconstructFollowSession,
   defaultCopySettings,
   dropDeskPosition,
   markLiveCloseError,
@@ -259,13 +260,10 @@ export function clearFollowSession() {
 
 export function setFtmoFollowTerminal(enabled: boolean) {
   patchDesk((current) => {
-    if (enabled) {
-      followSession = createFollowSession();
-      followSlaveCatchup.clear();
-    } else {
-      followSession = createFollowSession();
-      followSlaveCatchup.clear();
-    }
+    followSession = enabled
+      ? reconstructFollowSession(current.positions)
+      : createFollowSession();
+    followSlaveCatchup.clear();
     return { ...current, ftmoFollowTerminal: enabled };
   });
 }
