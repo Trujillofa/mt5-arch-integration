@@ -665,7 +665,7 @@ def test_r09_interrupted_cleanup_after_marker_deletion_recovers(
     real_delete = bcr._delete_retired_entry
     calls = {"n": 0}
 
-    def interrupted_delete(path: Path) -> None:
+    def interrupted_delete(path: Path, record: dict | None = None) -> None:
         calls["n"] += 1
         if calls["n"] == 1:
             # Simulate interruption after the ownership marker was removed.
@@ -673,7 +673,8 @@ def test_r09_interrupted_cleanup_after_marker_deletion_recovers(
             if metadata.exists():
                 metadata.unlink()
             raise OSError("simulated interruption after marker deletion")
-        real_delete(path)
+        assert record is not None
+        real_delete(path, record)
 
     monkeypatch.setattr(bcr, "_delete_retired_entry", interrupted_delete)
     with pytest.raises(OSError, match="simulated interruption after marker deletion"):

@@ -52,6 +52,8 @@ RETIRED_DIRNAME = ".retired"
 RETIREMENT_RECORD_PREFIX = ".retirement-"
 RETIREMENT_RECORD_SUFFIX = ".json"
 RETIRED_ENTRY_PREFIX = "retired-"
+RETIREMENT_TOKEN_PREFIX = ".retirement-token-"
+RETIREMENT_XATTR = b"user.mt5_arch_retirement"
 
 REQUIRED_COLUMNS: tuple[str, ...] = (
     "symbol",
@@ -849,6 +851,20 @@ def _retired_entry_name(retirement_id: str) -> str:
     return f"{RETIRED_ENTRY_PREFIX}{retirement_id}"
 
 
+def _retirement_token_name(retirement_id: str) -> str:
+    return f"{RETIREMENT_TOKEN_PREFIX}{retirement_id}"
+
+
+def _set_retirement_xattr(path: Path, retirement_id: str) -> bool:
+    if not hasattr(os, "setxattr"):
+        return False
+    try:
+        os.setxattr(path, RETIREMENT_XATTR, retirement_id.encode("ascii"))
+        return True
+    except OSError:
+        return False
+
+
 def _write_retirement_record(
     retired_root: Path,
     retirement_id: str,
@@ -856,6 +872,7 @@ def _write_retirement_record(
     created_at: str,
     source_inode: int,
     source_dev: int,
+    xattr_set: bool,
 ) -> Path:
     """Durably record ownership outside the directory that will be deleted."""
     record_path = _retirement_record_path(retired_root, retirement_id)
@@ -868,6 +885,8 @@ def _write_retirement_record(
         "source_generation": source_generation,
         "source_inode": int(source_inode),
         "source_dev": int(source_dev),
+        "token_name": _retirement_token_name(retirement_id),
+        "xattr_set": bool(xattr_set),
         "created_utc": created_at,
     }
     with open(tmp_path, "w", encoding="utf-8") as handle:
@@ -913,16 +932,57 @@ def _read_retirement_record(path: Path) -> dict[str, Any] | None:
         return None
     if isinstance(dev, bool) or not isinstance(dev, int) or dev < 0:
         return None
+    if record.get("token_name") != _retirement_token_name(retirement_id):
+        return None
+    if not isinstance(record.get("xattr_set"), bool):
+        return None
     return record
 
 
-def _delete_retired_entry(path: Path) -> None:
-    """Delete a retired tree; safe to interrupt at any point for later recovery."""
+def _verify_retirement_identity(path: Path, record: dict[str, Any]) -> bool:
+    """Verify the directory is the exact one named by the durable record."""
+    try:
+        stat = os.lstat(path)
+    except OSError:
+        return False
+    if stat.st_ino != record["source_inode"] or stat.st_dev != record["source_dev"]:
+        return False
+    retirement_id = str(record["retirement_id"])
+    if record.get("xattr_set"):
+        if not hasattr(os, "getxattr"):
+            return False
+        try:
+            return os.getxattr(path, RETIREMENT_XATTR) == retirement_id.encode("ascii")
+        except OSError:
+            return False
+    token_path = path / str(record["token_name"])
+    if token_path.is_symlink():
+        return False
+    if token_path.exists():
+        if not token_path.is_file():
+            return False
+        try:
+            return token_path.read_text(encoding="utf-8").strip() == retirement_id
+        except OSError:
+            return False
+    # A prior interrupted cleanup removed the token last; only an empty
+    # directory with the recorded inode can still be ours.
+    try:
+        return not any(path.iterdir())
+    except OSError:
+        return False
+
+
+def _delete_retired_entry(path: Path, record: dict[str, Any]) -> None:
+    """Delete a positively identified retired tree, token last."""
     if path.is_symlink() or not path.is_dir():
         raise CostReportError(f"refusing to delete non-directory retired entry: {path}")
+    if not _verify_retirement_identity(path, record):
+        raise CostReportError(f"retirement identity mismatch: {path}")
     metadata_path = path / GENERATION_OWNER_FILENAME
+    token_path = path / str(record["token_name"])
     for child in sorted(path.iterdir(), key=lambda p: p.name):
-        if child.name == GENERATION_OWNER_FILENAME:
+        if child.name == GENERATION_OWNER_FILENAME or child == token_path:
             continue
         if child.is_symlink() or not child.is_dir():
             child.unlink()
@@ -930,6 +990,8 @@ def _delete_retired_entry(path: Path) -> None:
             _remove_tree_no_follow(child)
     if metadata_path.is_symlink() or metadata_path.exists():
         metadata_path.unlink()
+    if token_path.is_symlink() or token_path.exists():
+        token_path.unlink()
     path.rmdir()
 
 
@@ -962,25 +1024,19 @@ def _recover_retired_entries(generations: Path) -> None:
                 f"ambiguous retirement: both source and destination exist: {source} -> {retired_path}"
             )
         if retired_exists:
-            if retired_path.is_symlink() or not retired_path.is_dir():
-                raise CostReportError(f"unmanaged or symlinked retired entry: {retired_path}")
-            stat = os.lstat(retired_path)
-            if stat.st_ino != record["source_inode"] or stat.st_dev != record["source_dev"]:
-                raise CostReportError(f"retirement identity mismatch: {retired_path}")
-            _delete_retired_entry(retired_path)
+            _delete_retired_entry(retired_path, record)
         elif source_exists:
             if current_target == source.name:
                 raise CostReportError(f"refusing to retire current generation: {source}")
             if source.is_symlink() or not source.is_dir():
                 raise CostReportError(f"unmanaged or symlinked generation directory: {source}")
-            stat = os.lstat(source)
-            if stat.st_ino != record["source_inode"] or stat.st_dev != record["source_dev"]:
+            if not _verify_retirement_identity(source, record):
                 raise CostReportError(f"retirement identity mismatch: {source}")
             staging = source.name.startswith(STAGING_PREFIX)
             if _read_owned_generation(source, staging=staging) is None:
                 raise CostReportError(f"unmanaged or symlinked generation directory: {source}")
             os.rename(source, retired_path)
-            _delete_retired_entry(retired_path)
+            _delete_retired_entry(retired_path, record)
         child.unlink()
 
 
@@ -994,6 +1050,15 @@ def _remove_owned_generation(path: Path, *, staging: bool = False) -> None:
         raise CostReportError(f"refusing to delete unmanaged generation directory: {path}")
     retired_root = _retired_area(path.parent)
     retirement_id = uuid.uuid4().hex
+    token_name = _retirement_token_name(retirement_id)
+    for child in path.iterdir():
+        if child.name.startswith(RETIREMENT_TOKEN_PREFIX):
+            if child.is_symlink() or not child.is_file():
+                raise CostReportError(f"unmanaged retirement token: {child}")
+            child.unlink()
+    token_path = path / token_name
+    token_path.write_text(retirement_id + "\n", encoding="utf-8")
+    xattr_set = _set_retirement_xattr(path, retirement_id)
     source_stat = path.stat()
     record_path = _write_retirement_record(
         retired_root,
@@ -1002,10 +1067,12 @@ def _remove_owned_generation(path: Path, *, staging: bool = False) -> None:
         datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         source_stat.st_ino,
         source_stat.st_dev,
+        xattr_set,
     )
+    record = json.loads(record_path.read_text(encoding="utf-8"))
     retired_path = retired_root / _retired_entry_name(retirement_id)
     os.rename(path, retired_path)
-    _delete_retired_entry(retired_path)
+    _delete_retired_entry(retired_path, record)
     record_path.unlink()
 
 
