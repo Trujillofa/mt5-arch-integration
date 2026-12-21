@@ -883,9 +883,10 @@ for (const [label, rearm] of [
   assert.ok(!h.desk.positions.some((r) => r.id === "leg_fn"), "R06b second row closed");
 }
 
-// R03b: timed-out close reconciles destination state before retrying.
+// R03b/R11/R12: timed-out close reconciles destination state before retrying;
+// disconnected or incomplete destination snapshots cannot confirm closure.
 {
-  let probeMode: "none" | "present" | "absent" = "none";
+  let probeMode: "none" | "disconnected" | "missing" | "present" | "absent" = "none";
   const h = makeFollowHarness({
     initialDesk: deskWithLegs([
       slaveLeg("leg_wsf", "wsf", ACCOUNT_IDS.wsf, "grp_follow_42", 742, 1.0, 3.0),
@@ -893,6 +894,13 @@ for (const [label, rearm] of [
     postOrder: async () => failResult("timeout", "close deadline"),
     probeBroker: async () => {
       if (probeMode === "none") return null;
+      if (probeMode === "disconnected") return { connectionStatus: "disconnected" };
+      if (probeMode === "missing") {
+        return destinationReport([], [], {
+          openPositions: undefined,
+          pendingOrders: undefined,
+        });
+      }
       if (probeMode === "present") {
         return destinationReport([
           { ticket: 742, symbol: "EURUSD", side: "buy", volume: 0.01, open_price: 1.08, stop_loss: 1.0, take_profit: 3.0, profit: 0, magic: 0, status: "open" },
@@ -907,6 +915,15 @@ for (const [label, rearm] of [
   assert.equal(h.session.obligations.get("close:leg_wsf")?.status, "timeout", "R03b close timeout stored");
   await h.run(emptyReport);
   assert.equal(h.calls.length, 1, "R03b no close retry while probe unavailable");
+  probeMode = "disconnected";
+  await h.run(emptyReport);
+  assert.equal(h.calls.length, 1, "R11 disconnected destination cannot confirm closure");
+  assert.ok(h.desk.positions.some((r) => r.id === "leg_wsf"), "R11 close row kept");
+  assert.equal(h.session.obligations.get("close:leg_wsf")?.status, "timeout", "R11 close obligation preserved");
+  probeMode = "missing";
+  await h.run(emptyReport);
+  assert.equal(h.calls.length, 1, "R12 missing destination arrays cannot confirm closure");
+  assert.ok(h.desk.positions.some((r) => r.id === "leg_wsf"), "R12 close row kept");
   probeMode = "present";
   await h.run(emptyReport);
   assert.equal(h.calls.length, 2, "R03b close retried when destination still open");
