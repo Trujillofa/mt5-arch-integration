@@ -181,13 +181,13 @@ TradeMarginCall=0
 [Email]
 Enable=0
 [Events]
-Enable=1
+Enable=0
 News=news.wav
 NewsEnable=0
 Expert Advisor=expert.wav
-Expert AdvisorEnable=1
+Expert AdvisorEnable=0
 Alert=alert.wav
-AlertEnable=1
+AlertEnable=0
 """
 text = text.replace("\r\n", "\n").replace("\n", "\r\n")
 p.write_bytes(b"\xff\xfe" + text.encode("utf-16-le"))
