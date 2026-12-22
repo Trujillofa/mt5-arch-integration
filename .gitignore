@@ -140,3 +140,6 @@ pi-session-*.html
 
 # live_trader per-intent state (runtime)
 state/
+
+# Tick-spread exports (bulk raw CSV/JSON stays local; reports are outputs)
+results/broker_costs/exports/

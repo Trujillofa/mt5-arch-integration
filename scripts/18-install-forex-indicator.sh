@@ -74,6 +74,7 @@ SRC_SCRIPTS=(
   "${ROOT}/mql5/Scripts/ExportInstrumentHistory.mq5"
   "${ROOT}/mql5/Scripts/ExportEconomicCalendar.mq5"
   "${ROOT}/mql5/Scripts/ExportUsIndexM5.mq5"
+  "${ROOT}/mql5/Scripts/ExportTickSpreads.mq5"
 )
 # Runtime data (no recompile needed — regenerate with scripts/tpl_to_sr_levels.py)
 SRC_FILES=(
@@ -178,6 +179,7 @@ Next steps:
        Scripts/ExportSymbolSyncAudit.mq5     ← optional H1 calendar / spread audit
        Scripts/ExportEconomicCalendar.mq5    ← optional MetaQuotes calendar dump
        Scripts/ExportUsIndexM5.mq5           ← US100/US30 M5 dump (does not kill terminal)
+       Scripts/ExportTickSpreads.mq5         ← optional per-broker tick spread dump
   2. FX/gold H1: ForexHtfPivotsFib
      BTCUSD H1:  BtcTrendPullback
      US30/US100 M5: UsIndexSessionScalp
