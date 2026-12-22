@@ -4,6 +4,7 @@ Type=Application
 Name=Seven Desk
 Comment=Multi-account copy terminal (standalone Chromium --app=)
 Exec=omarchy-launch-webapp http://127.0.0.1:3847
+StartupWMClass=chrome-127.0.0.1__-Default
 Icon=/home/yderf/Projects/trading/mt5-arch-integration/apps/seven-desk/public/icon-512.png
 Terminal=false
 Categories=Office;Finance;
