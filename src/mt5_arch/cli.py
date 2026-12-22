@@ -115,6 +115,22 @@ def build_parser() -> argparse.ArgumentParser:
             f"(default: {DEFAULT_DEAL_DUMP_TIMEOUT_SECONDS:g})"
         ),
     )
+    p_calendar = sub.add_parser(
+        "calendar",
+        parents=[common],
+        help="Read an exported MT5 economic-calendar CSV (offline; no terminal)",
+    )
+    p_calendar.add_argument("--csv", required=True, help="Path to calendar_values CSV")
+    p_calendar.add_argument("--country", default=None, help="Filter by country code (e.g. US)")
+    p_calendar.add_argument(
+        "--event-code", dest="event_code", default=None, help="Filter by event code"
+    )
+    p_calendar.add_argument(
+        "--from", dest="from_", default=None, help="Filter time_server >= from (ISO/date)"
+    )
+    p_calendar.add_argument(
+        "--to", dest="to_", default=None, help="Filter time_server <= to (ISO/date)"
+    )
 
     return parser
 
@@ -313,6 +329,68 @@ def cmd_candles(
     return 0
 
 
+def cmd_calendar(
+    csv_path: str,
+    country: str | None,
+    event_code: str | None,
+    from_: str | None,
+    to_: str | None,
+    as_json: bool,
+) -> int:
+    from datetime import datetime
+
+    from mt5_arch.calendar import CalendarCsvError, load_calendar_csv
+
+    def _parse_bound(value: str, *, end_of_day: bool) -> datetime:
+        text = value.strip()
+        parsed = datetime.fromisoformat(text)
+        if len(text) == 10 and end_of_day:
+            parsed = parsed.replace(hour=23, minute=59, second=59, microsecond=999999)
+        return parsed
+
+    try:
+        start = _parse_bound(from_, end_of_day=False) if from_ else None
+        end = _parse_bound(to_, end_of_day=True) if to_ else None
+        rows = load_calendar_csv(csv_path)
+    except (OSError, ValueError, CalendarCsvError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    country_key = country.strip().upper() if country else None
+    code_key = event_code.strip().lower() if event_code else None
+    filtered = []
+    for row in rows:
+        if country_key and row.country_code.upper() != country_key:
+            continue
+        if code_key and row.event_code.lower() != code_key:
+            continue
+        if start and row.time_server < start:
+            continue
+        if end and row.time_server > end:
+            continue
+        filtered.append(row)
+
+    payload = [row.model_dump(mode="json") for row in filtered]
+    if as_json:
+        _print_result(payload, as_json=True)
+        return 0
+    print(f"calendar rows {len(filtered)} (time_server = trade-server wall clock, not UTC)")
+    print(
+        f"{'time_server':<20} {'country':<8} {'currency':<8} {'importance':>10} "
+        f"{'event_code':<28} {'actual':>10} {'forecast':>10} {'prev':>10} event_name"
+    )
+    for row in filtered:
+        actual = "" if row.actual is None else f"{row.actual:g}"
+        forecast = "" if row.forecast is None else f"{row.forecast:g}"
+        prev = "" if row.prev is None else f"{row.prev:g}"
+        print(
+            f"{row.time_server.strftime('%Y-%m-%d %H:%M'):<20} {row.country_code:<8} "
+            f"{row.currency:<8} {row.importance:>10} {row.event_code:<28} "
+            f"{actual:>10} {forecast:>10} {prev:>10} {row.event_name}"
+        )
+    return 0
+
+
 def cmd_positions(client: Any, as_json: bool) -> int:
     if not isinstance(client, FileBridgeClient):
         print("error: positions is file-bridge only (set MT5_BACKEND=file)", file=sys.stderr)
@@ -396,6 +474,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "resolve":
         return cmd_resolve(args.broker, args.symbol, args.json)
+
+    if args.command == "calendar":
+        return cmd_calendar(
+            args.csv,
+            args.country,
+            args.event_code,
+            args.from_,
+            args.to_,
+            args.json,
+        )
 
     try:
         client = _open_client(settings)

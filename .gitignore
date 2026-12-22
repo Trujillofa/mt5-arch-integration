@@ -35,6 +35,10 @@ ops/diagnostics/
 # Compiled MetaTrader binaries (repo tracks .mq5 sources only)
 mql5/**/*.ex5
 
+# Economic calendar exports (bulk CSV stays local; manifests are tracked)
+results/calendar/*/
+!results/calendar/manifests/
+
 # Runtime artifacts
 data/
 logs/
