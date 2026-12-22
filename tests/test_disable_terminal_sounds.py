@@ -81,6 +81,8 @@ def test_indented_section_header_after_events_is_preserved() -> None:
 def test_ambiguous_header_is_rejected_before_writing() -> None:
     with pytest.raises(ValueError, match="ambiguous section header"):
         dts.disable_event_sounds("[Events]\nEnable=1\n[Common] extra\nLogin=1\n")
+    with pytest.raises(ValueError, match="ambiguous section header"):
+        dts.disable_event_sounds("[Events]\nEnable=1\n[Common Login=42\n")
 
 
 def test_duplicate_events_sections_are_rejected() -> None:
@@ -140,9 +142,7 @@ def test_cli_check_returns_2_on_ambiguous_or_malformed_config(tmp_path: Path) ->
     prefix = tmp_path / ".mt5-bad"
     config = prefix / "drive_c/Program Files/Bad Terminal/Config/common.ini"
     config.parent.mkdir(parents=True)
-    config.write_bytes(
-        dts.encode_common_ini("[Events]\nEnable=0\nnot-a-key-value\n", "utf-16-le")
-    )
+    config.write_bytes(dts.encode_common_ini("[Events]\nEnable=0\nnot-a-key-value\n", "utf-16-le"))
     assert dts.main(["--check", "--prefix", str(prefix)]) == 2
     assert dts.main(["--apply", "--prefix", str(prefix)]) == 2
 
@@ -155,6 +155,47 @@ def test_atomic_write_preserves_permissions_and_content(tmp_path: Path) -> None:
     assert path.read_bytes() == b"new"
     assert stat.S_IMODE(path.stat().st_mode) == 0o640
     assert not list(tmp_path.glob(".common.ini.*.tmp"))
+
+
+def test_atomic_write_interrupted_replace_leaves_original(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "common.ini"
+    path.write_bytes(b"old")
+
+    def fail_replace(src: str, dst: str) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(dts.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        dts.atomic_write_bytes(path, b"new")
+    assert path.read_bytes() == b"old"
+    assert not list(tmp_path.glob(".common.ini.*.tmp"))
+
+
+def test_apply_file_rejects_symlink_before_backup(tmp_path: Path) -> None:
+    target = tmp_path / "target.ini"
+    target.write_bytes(b"target")
+    link = tmp_path / "common.ini"
+    link.symlink_to(target)
+    backups = tmp_path / "backups"
+    with pytest.raises(ValueError, match="refusing to replace symlink"):
+        dts.apply_file(link, tmp_path, dry_run=False, backup_dir=backups)
+    assert not backups.exists()
+
+
+def test_apply_file_silent_config_is_not_rewritten(tmp_path: Path) -> None:
+    config = tmp_path / "common.ini"
+    original = b"\xff\xfe" + "[Common]\r\nLogin=1\r\n[Events]\r\nEnable=0\r\n".encode("utf-16-le")
+    config.write_bytes(original)
+    backups = tmp_path / "backups"
+    assert dts.apply_file(config, tmp_path, dry_run=False, backup_dir=backups) is False
+    assert config.read_bytes() == original
+    assert not backups.exists()
+
+
+def test_cli_bad_prefix_returns_error(tmp_path: Path) -> None:
+    assert dts.main(["--check", "--prefix", str(tmp_path / "missing")]) == 2
 
 
 def test_cli_apply_and_check(tmp_path: Path) -> None:

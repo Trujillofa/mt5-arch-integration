@@ -55,7 +55,7 @@ Testing Finished=expert.wav
 Testing FinishedEnable=0"""
 
 SECTION_RE = re.compile(r"^\s*\[(?P<name>[^\]]+)\]\s*$", re.IGNORECASE)
-HEADER_LIKE_RE = re.compile(r"^\s*\[[^\]]*\]")
+HEADER_LIKE_RE = re.compile(r"^\s*\[")
 EVENTS_HEADER_RE = re.compile(r"^\s*\[Events\]\s*$", re.IGNORECASE)
 NOTIFICATION_HEADER_RE = re.compile(r"^\s*\[Notification\]\s*$", re.IGNORECASE)
 
@@ -272,8 +272,14 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
 
 
 def apply_file(path: Path, prefix: Path, *, dry_run: bool, backup_dir: Path | None) -> bool:
+    if path.is_symlink():
+        raise ValueError(f"refusing to replace symlink: {path}")
     raw = path.read_bytes()
     text, encoding = decode_common_ini(raw)
+    validate_common_ini(text)
+    master, flags, has_events = events_status(text)
+    if has_events and not master and flags == 0:
+        return False
     updated, changed = disable_event_sounds(text)
     if not changed:
         return False
@@ -309,13 +315,20 @@ def main(argv: list[str] | None = None) -> int:
 
     prefixes = [path.expanduser().resolve() for path in (args.prefix or default_prefixes())]
     files = iter_common_ini(prefixes)
+    errors = 0
+    if args.prefix is not None:
+        found = {prefix for prefix, _ in files}
+        for prefix in prefixes:
+            if prefix in found:
+                continue
+            errors += 1
+            print(f"ERROR: no common.ini under prefix: {prefix}", file=sys.stderr)
     if not files:
         print("no common.ini files found", file=sys.stderr)
         return 2
 
     noisy = 0
     changed = 0
-    errors = 0
     for prefix, path in files:
         try:
             text, _ = decode_common_ini(path.read_bytes())
