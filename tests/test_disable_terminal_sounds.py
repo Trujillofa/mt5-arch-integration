@@ -35,10 +35,11 @@ def test_disable_event_sounds_replaces_section_and_preserves_others() -> None:
     assert "AlertEnable=0" in updated
     assert "Expert AdvisorEnable=0" in updated
     assert "Enable=1" not in updated
-    master, flags, has_events = dts.events_status(updated)
+    master, flags, has_events, has_enable = dts.events_status(updated)
     assert master is False
     assert flags == 0
     assert has_events is True
+    assert has_enable is True
 
 
 def test_disable_event_sounds_inserts_before_notification() -> None:
@@ -73,7 +74,7 @@ def test_indented_section_header_after_events_is_preserved() -> None:
     assert changed
     assert "  [Common]\nLogin=42" in updated
     assert updated.count("[Events]") == 1
-    master, flags, _ = dts.events_status(updated)
+    master, flags, _, _ = dts.events_status(updated)
     assert master is False
     assert flags == 0
 
@@ -125,13 +126,11 @@ def test_unique_backup_path_never_overwrites(tmp_path: Path) -> None:
 
 
 def test_write_unique_backup_skips_existing_and_dangling_symlink(tmp_path: Path) -> None:
-    src = tmp_path / "common.ini"
-    src.write_bytes(b"fresh-data")
     backups = tmp_path / "backups"
     backups.mkdir()
     (backups / "b.bak").write_bytes(b"existing")
     (backups / "b.bak.1").symlink_to(tmp_path / "must-not-be-created")
-    written = dts.write_unique_backup(src, backups, "b.bak")
+    written = dts.write_unique_backup(b"fresh-data", 0o600, backups, "b.bak")
     assert written.name == "b.bak.2"
     assert written.read_bytes() == b"fresh-data"
     assert (backups / "b.bak").read_bytes() == b"existing"
@@ -145,6 +144,49 @@ def test_cli_check_returns_2_on_ambiguous_or_malformed_config(tmp_path: Path) ->
     config.write_bytes(dts.encode_common_ini("[Events]\nEnable=0\nnot-a-key-value\n", "utf-16-le"))
     assert dts.main(["--check", "--prefix", str(prefix)]) == 2
     assert dts.main(["--apply", "--prefix", str(prefix)]) == 2
+
+
+def test_atomic_write_detects_concurrent_save(tmp_path: Path) -> None:
+    path = tmp_path / "common.ini"
+    path.write_bytes(b"old")
+    before = path.stat()
+    path.write_bytes(b"changed-by-terminal")
+    with pytest.raises(ValueError, match="config changed while updating"):
+        dts.atomic_write_bytes(path, b"new", expected=before)
+    assert path.read_bytes() == b"changed-by-terminal"
+    assert not list(tmp_path.glob(".common.ini.*.tmp"))
+
+
+def test_missing_events_enable_key_is_not_silent() -> None:
+    text = "[Events]\nAlertEnable=0\n"
+    master, flags, has_events, has_enable = dts.events_status(text)
+    assert master is False
+    assert flags == 0
+    assert has_events is True
+    assert has_enable is False
+
+
+def test_events_header_with_inner_spaces_is_recognized() -> None:
+    updated, changed = dts.disable_event_sounds("[Common]\nLogin=1\n[ Events ]\nEnable=1\n")
+    assert changed
+    assert updated.count("[Events]") == 1
+    master, flags, has_events, has_enable = dts.events_status(updated)
+    assert master is False
+    assert flags == 0
+    assert has_events is True
+    assert has_enable is True
+
+
+def test_apply_file_does_not_rewrite_missing_enable_key(tmp_path: Path) -> None:
+    config = tmp_path / "common.ini"
+    config.write_bytes(
+        dts.encode_common_ini("[Common]\nLogin=1\n[Events]\nAlertEnable=0\n", "utf-16-le")
+    )
+    backups = tmp_path / "backups"
+    assert dts.apply_file(config, tmp_path, dry_run=False, backup_dir=backups) is True
+    text, _ = dts.decode_common_ini(config.read_bytes())
+    assert "Enable=0" in text
+    assert len(list(backups.iterdir())) == 1
 
 
 def test_atomic_write_preserves_permissions_and_content(tmp_path: Path) -> None:
@@ -209,10 +251,11 @@ def test_cli_apply_and_check(tmp_path: Path) -> None:
 
     assert dts.main(["--apply", "--prefix", str(prefix), "--backup-dir", str(backups)]) == 0
     text, _ = dts.decode_common_ini(config.read_bytes())
-    master, flags, has_events = dts.events_status(text)
+    master, flags, has_events, has_enable = dts.events_status(text)
     assert master is False
     assert flags == 0
     assert has_events is True
+    assert has_enable is True
     backup_files = list(backups.iterdir())
     assert len(backup_files) == 1
     assert backup_files[0].name.startswith(

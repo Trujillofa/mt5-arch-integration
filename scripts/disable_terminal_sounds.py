@@ -22,7 +22,6 @@ import argparse
 import contextlib
 import os
 import re
-import shutil
 import stat
 import sys
 import tempfile
@@ -54,10 +53,10 @@ Trailing StopEnable=0
 Testing Finished=expert.wav
 Testing FinishedEnable=0"""
 
-SECTION_RE = re.compile(r"^\s*\[(?P<name>[^\]]+)\]\s*$", re.IGNORECASE)
+SECTION_RE = re.compile(r"^\s*\[\s*(?P<name>[^\]]+?)\s*\]\s*$", re.IGNORECASE)
 HEADER_LIKE_RE = re.compile(r"^\s*\[")
-EVENTS_HEADER_RE = re.compile(r"^\s*\[Events\]\s*$", re.IGNORECASE)
-NOTIFICATION_HEADER_RE = re.compile(r"^\s*\[Notification\]\s*$", re.IGNORECASE)
+EVENTS_HEADER_RE = re.compile(r"^\s*\[\s*Events\s*\]\s*$", re.IGNORECASE)
+NOTIFICATION_HEADER_RE = re.compile(r"^\s*\[\s*Notification\s*\]\s*$", re.IGNORECASE)
 
 
 def decode_common_ini(raw: bytes) -> tuple[str, str]:
@@ -150,13 +149,14 @@ def disable_event_sounds(text: str) -> tuple[str, bool]:
     return updated, changed
 
 
-def events_status(text: str) -> tuple[bool, int, bool]:
-    """Return (master_enabled, enabled_event_flag_count, has_events_section)."""
+def events_status(text: str) -> tuple[bool, int, bool, bool]:
+    """Return (master_enabled, enabled_event_flag_count, has_events_section, has_enable)."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     in_events = False
     master = False
     enabled_flags = 0
     has_events = False
+    has_enable = False
     for line in normalized.split("\n"):
         if SECTION_RE.match(line):
             in_events = bool(EVENTS_HEADER_RE.match(line))
@@ -168,10 +168,11 @@ def events_status(text: str) -> tuple[bool, int, bool]:
         key = key.strip()
         value = value.strip().lower()
         if key.lower() == "enable":
+            has_enable = True
             master = value in {"1", "true", "yes"}
         elif key.lower().endswith("enable") and value in {"1", "true", "yes"}:
             enabled_flags += 1
-    return master, enabled_flags, has_events
+    return master, enabled_flags, has_events, has_enable
 
 
 def iter_common_ini(prefixes: list[Path]) -> list[tuple[Path, Path]]:
@@ -212,11 +213,9 @@ def unique_backup_path(directory: Path, filename: str) -> Path:
     return candidate
 
 
-def write_unique_backup(source: Path, backup_dir: Path, filename: str) -> Path:
+def write_unique_backup(data: bytes, mode: int, backup_dir: Path, filename: str) -> Path:
     """Create a backup without overwriting existing files or following symlinks."""
     backup_dir.mkdir(parents=True, exist_ok=True)
-    data = source.read_bytes()
-    mode = stat.S_IMODE(source.stat().st_mode)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -234,7 +233,7 @@ def write_unique_backup(source: Path, backup_dir: Path, filename: str) -> Path:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        shutil.copystat(source, candidate, follow_symlinks=False)
+        os.chmod(candidate, mode)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(candidate)
@@ -242,11 +241,15 @@ def write_unique_backup(source: Path, backup_dir: Path, filename: str) -> Path:
     return candidate
 
 
-def atomic_write_bytes(path: Path, data: bytes) -> None:
+def file_identity(info: os.stat_result) -> tuple[int, int, int, int]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def atomic_write_bytes(path: Path, data: bytes, expected: os.stat_result | None = None) -> None:
     """Replace path atomically without truncating it on an interrupted write."""
     if path.is_symlink():
         raise ValueError(f"refusing to replace symlink: {path}")
-    existing = path.stat()
+    existing = expected or path.stat()
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -256,6 +259,13 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         os.chmod(tmp_name, stat.S_IMODE(existing.st_mode))
         with contextlib.suppress(PermissionError):
             os.chown(tmp_name, existing.st_uid, existing.st_gid)
+        if expected is not None:
+            try:
+                current = path.stat()
+            except OSError as exc:
+                raise ValueError(f"config disappeared while updating: {path}") from exc
+            if file_identity(current) != file_identity(expected):
+                raise ValueError(f"config changed while updating: {path}")
         os.replace(tmp_name, path)
         try:
             dir_fd = os.open(path.parent, os.O_RDONLY)
@@ -274,19 +284,25 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
 def apply_file(path: Path, prefix: Path, *, dry_run: bool, backup_dir: Path | None) -> bool:
     if path.is_symlink():
         raise ValueError(f"refusing to replace symlink: {path}")
+    before = path.stat()
     raw = path.read_bytes()
     text, encoding = decode_common_ini(raw)
     validate_common_ini(text)
-    master, flags, has_events = events_status(text)
-    if has_events and not master and flags == 0:
+    master, flags, has_events, has_enable = events_status(text)
+    if has_events and has_enable and not master and flags == 0:
         return False
     updated, changed = disable_event_sounds(text)
     if not changed:
         return False
     if not dry_run:
         if backup_dir is not None:
-            write_unique_backup(path, backup_dir, backup_filename(prefix, path, time.time_ns()))
-        atomic_write_bytes(path, encode_common_ini(updated, encoding))
+            write_unique_backup(
+                raw,
+                stat.S_IMODE(before.st_mode),
+                backup_dir,
+                backup_filename(prefix, path, time.time_ns()),
+            )
+        atomic_write_bytes(path, encode_common_ini(updated, encoding), expected=before)
     return True
 
 
@@ -333,8 +349,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             text, _ = decode_common_ini(path.read_bytes())
             validate_common_ini(text)
-            master, flags, has_events = events_status(text)
-            noisy_here = not has_events or master or flags > 0
+            master, flags, has_events, has_enable = events_status(text)
+            noisy_here = not has_events or not has_enable or master or flags > 0
             noisy += int(noisy_here)
             if args.apply:
                 did = apply_file(path, prefix, dry_run=False, backup_dir=args.backup_dir)
@@ -344,6 +360,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     f"{'SOUND-ON' if noisy_here else 'silent'}: {path} "
                     f"(section={'yes' if has_events else 'missing'}, "
+                    f"enable_key={'yes' if has_enable else 'missing'}, "
                     f"Enable={'1' if master else '0'}, event_flags_on={flags})"
                 )
         except (OSError, UnicodeError, ValueError) as exc:
