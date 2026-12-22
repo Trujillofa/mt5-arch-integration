@@ -39,4 +39,6 @@ export interface NeomaaLiveReport {
   nextSecretNeeded: string | null;
   pendingOrders: BridgePendingOrder[];
   openPositions: BridgeOpenPosition[];
+  snapshotComplete: boolean;
+  snapshotIssues: string[];
 }

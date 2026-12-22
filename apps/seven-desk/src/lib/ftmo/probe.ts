@@ -234,7 +234,7 @@ export function probeFtmoLive(opts?: { poll?: boolean }): FtmoLiveReport {
 
   return {
     source: "operator-env",
-    fetchedAt: new Date().toISOString(),
+    fetchedAt: snapshotRead.fetchedAt ?? "",
     usedOperatorEnv: usedOperator,
     ordersPlaced: false,
     winePrefixPresent,

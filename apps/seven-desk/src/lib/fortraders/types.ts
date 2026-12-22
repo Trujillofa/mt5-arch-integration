@@ -39,4 +39,6 @@ export interface FortradersLiveReport {
   nextSecretNeeded: string | null;
   pendingOrders: BridgePendingOrder[];
   openPositions: BridgeOpenPosition[];
+  snapshotComplete: boolean;
+  snapshotIssues: string[];
 }

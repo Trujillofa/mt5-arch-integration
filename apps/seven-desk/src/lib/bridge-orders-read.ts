@@ -21,6 +21,16 @@ export interface BridgeSnapshotRead {
   pendings: BridgePendingOrder[];
   complete: boolean;
   issues: string[];
+  /** Oldest component file mtime, or null when the pair is incomplete. */
+  fetchedAt: string | null;
+}
+
+function fileMtimeMs(path: string): number | null {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return null;
+  }
 }
 
 function readArrayFile(path: string, key: "positions" | "orders"): unknown[] | null {
@@ -44,21 +54,32 @@ export function readBridgeSnapshotFromDirs(
 ): BridgeSnapshotRead {
   const issues: string[] = [];
   if (freshness && !canReportConnected(freshness)) {
-    return { positions: [], pendings: [], complete: false, issues: ["bridge_not_connected"] };
+    return {
+      positions: [],
+      pendings: [],
+      complete: false,
+      issues: ["bridge_not_connected"],
+      fetchedAt: null,
+    };
   }
   for (const dir of dirs) {
     const positionsPath = join(dir, "positions.json");
     const ordersPath = join(dir, "orders.json");
-    const positionsList = isFile(positionsPath) ? readArrayFile(positionsPath, "positions") : null;
-    const ordersList = isFile(ordersPath) ? readArrayFile(ordersPath, "orders") : null;
+    const positionsMtime = fileMtimeMs(positionsPath);
+    const ordersMtime = fileMtimeMs(ordersPath);
+    const positionsList =
+      positionsMtime == null ? null : readArrayFile(positionsPath, "positions");
+    const ordersList = ordersMtime == null ? null : readArrayFile(ordersPath, "orders");
     if (positionsList === null) issues.push("positions_unreadable");
     if (ordersList === null) issues.push("orders_unreadable");
     if (positionsList !== null && ordersList !== null) {
+      const oldestMs = Math.min(positionsMtime!, ordersMtime!);
       return {
         positions: parseOpenPositions({ positions: positionsList }),
         pendings: parsePendingOrders({ orders: ordersList }),
         complete: true,
         issues: [],
+        fetchedAt: new Date(oldestMs).toISOString(),
       };
     }
     // If a dir has both files but one is malformed, keep looking only if a
@@ -69,6 +90,7 @@ export function readBridgeSnapshotFromDirs(
     pendings: [],
     complete: false,
     issues: issues.length ? issues : ["snapshot_files_missing"],
+    fetchedAt: null,
   };
 }
 

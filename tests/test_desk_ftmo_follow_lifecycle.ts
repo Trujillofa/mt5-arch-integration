@@ -14,6 +14,7 @@ import {
 } from "../apps/seven-desk/src/lib/ftmo/follow-poll.ts";
 import {
   executeFtmoFollowPlan,
+  reconcileFollowObligation,
   type FollowExecutionPort,
   type FollowOrderRequest,
 } from "../apps/seven-desk/src/lib/ftmo/follow-execute.ts";
@@ -633,9 +634,11 @@ function destinationReport(
     connectionStatus: "connected",
     login: WSF_LOGIN,
     server: WSF_SERVER,
-    fetchedAt: new Date(NOW + 1_000).toISOString(),
+    fetchedAt: new Date(NOW + 1).toISOString(),
     openPositions: positions,
     pendingOrders: pendings,
+    snapshotComplete: true,
+    snapshotIssues: [],
     ...overrides,
   };
 }
@@ -1026,7 +1029,7 @@ for (const [label, rearm] of [
       { ticket: 742, symbol: "EURUSD", side: "buy", volume: 0.01, open_price: 1.08, stop_loss: 1.1, take_profit: 3.0, profit: 0, magic: 0, status: "open" },
     ],
     [],
-    { fetchedAt: new Date(NOW + 1_000).toISOString() }
+    { fetchedAt: new Date(NOW + 1).toISOString() }
   );
   await h.run(reportWithLevels(1.1, 3.0));
   assert.equal(h.calls.length, 1, "R19 post-dispatch evidence resolves without resend");
@@ -1061,7 +1064,7 @@ for (const [label, rearm] of [
   assert.ok(h.desk.positions.some((r) => r.id === "leg_wsf"), "R19 pre-dispatch close keeps row");
   assert.equal(h.session.obligations.get("close:leg_wsf")?.status, "timeout", "R19 close obligation preserved");
   probe = destinationReport([], [], {
-    fetchedAt: new Date(NOW + 1_000).toISOString(),
+    fetchedAt: new Date(NOW + 1).toISOString(),
   });
   await h.run(emptyReport);
   assert.equal(h.calls.length, 1, "R19 post-dispatch close evidence resolves without resend");
@@ -1161,6 +1164,20 @@ for (const [label, firstTarget, latestTarget] of [
   assert.equal(staged?.status, "queued", "rearm stages lagging destination modify");
   assert.equal(staged?.desiredSl, 1.1, "rearm desired SL from master row");
   assert.equal(staged?.confirmedSl, 1.0, "rearm confirmed SL from slave row");
+}
+
+// R19: invalid dispatch timestamps must fail closed before a probe can confirm.
+for (const invalid of [Number.NaN, 0, -1, Number.NEGATIVE_INFINITY, 1_700_000_000]) {
+  const result = await reconcileFollowObligation(
+    {
+      kind: "close",
+      broker: "wsf",
+      ticket: 742,
+      dispatchedAt: invalid,
+    } as never,
+    async () => destinationReport([])
+  );
+  assert.deepEqual(result, { status: "unavailable" }, `invalid dispatchedAt ${invalid}`);
 }
 
 console.log("test_desk_ftmo_follow_lifecycle ok");

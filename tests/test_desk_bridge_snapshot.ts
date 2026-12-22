@@ -1,0 +1,127 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { readBridgeSnapshotFromDirs } from "../apps/seven-desk/src/lib/bridge-orders-read.ts";
+import { validateDestinationBrokerSnapshot } from "../apps/seven-desk/src/lib/ftmo/follow-execute.ts";
+
+const dir = mkdtempSync(join(tmpdir(), "seven-desk-bridge-"));
+const positionsPath = join(dir, "positions.json");
+const ordersPath = join(dir, "orders.json");
+const oldest = 1_700_000_000_000;
+const newer = oldest + 2_000;
+
+writeFileSync(
+  positionsPath,
+  JSON.stringify({
+    positions: [
+      {
+        ticket: 42,
+        symbol: "EURUSD",
+        side: "buy",
+        volume: 0.01,
+        open_price: 1.08,
+        stop_loss: 1.0,
+        take_profit: 3.0,
+        profit: 0,
+        magic: 0,
+        status: "open",
+      },
+    ],
+  })
+);
+writeFileSync(ordersPath, JSON.stringify({ orders: [] }));
+utimesSync(positionsPath, new Date(oldest), new Date(oldest));
+utimesSync(ordersPath, new Date(newer), new Date(newer));
+
+const complete = readBridgeSnapshotFromDirs([dir]);
+assert.equal(complete.complete, true);
+assert.equal(complete.issues.length, 0);
+assert.equal(complete.fetchedAt, new Date(oldest).toISOString());
+assert.equal(complete.positions[0]?.ticket, 42);
+assert.equal(complete.pendings.length, 0);
+
+rmSync(ordersPath);
+const missing = readBridgeSnapshotFromDirs([dir]);
+assert.equal(missing.complete, false);
+assert.equal(missing.fetchedAt, null);
+assert.ok(missing.issues.includes("orders_unreadable"));
+
+writeFileSync(ordersPath, "{not-json");
+const malformed = readBridgeSnapshotFromDirs([dir]);
+assert.equal(malformed.complete, false);
+assert.equal(malformed.fetchedAt, null);
+assert.ok(malformed.issues.includes("orders_unreadable"));
+
+writeFileSync(ordersPath, JSON.stringify({ orders: [] }));
+utimesSync(ordersPath, new Date(newer), new Date(newer));
+const nowMs = oldest + 5_000;
+const validReport = {
+  connectionStatus: "connected",
+  login: "149736",
+  server: "WSFmarkets-Server",
+  fetchedAt: complete.fetchedAt,
+  openPositions: [
+    {
+      ticket: 42,
+      symbol: "EURUSD",
+      side: "buy",
+      volume: 0.01,
+      open_price: 1.08,
+      stop_loss: 1.0,
+      take_profit: 3.0,
+      profit: 0,
+      magic: 0,
+      status: "open",
+    },
+  ],
+  pendingOrders: [],
+  snapshotComplete: true,
+  snapshotIssues: [],
+};
+
+assert.equal(
+  validateDestinationBrokerSnapshot("wsf", validReport, {
+    nowMs,
+    notBeforeMs: oldest - 1_000,
+  }).ok,
+  true
+);
+assert.deepEqual(
+  validateDestinationBrokerSnapshot("wsf", validReport, {
+    nowMs,
+    notBeforeMs: oldest,
+  }),
+  { ok: false, reason: "pre_dispatch_snapshot" }
+);
+assert.deepEqual(
+  validateDestinationBrokerSnapshot("wsf", validReport, {
+    nowMs,
+    notBeforeMs: Number.NaN,
+  }),
+  { ok: false, reason: "invalid_dispatched_at" }
+);
+assert.deepEqual(
+  validateDestinationBrokerSnapshot("wsf", validReport, {
+    nowMs,
+    notBeforeMs: 1_700_000_000,
+  }),
+  { ok: false, reason: "invalid_dispatched_at" }
+);
+assert.deepEqual(
+  validateDestinationBrokerSnapshot("wsf", validReport, {
+    nowMs: Number.NaN,
+  }),
+  { ok: false, reason: "invalid_now" }
+);
+assert.deepEqual(
+  validateDestinationBrokerSnapshot(
+    "wsf",
+    { ...validReport, snapshotComplete: false },
+    { nowMs }
+  ),
+  { ok: false, reason: "snapshot_incomplete" }
+);
+
+rmSync(dir, { recursive: true, force: true });
+console.log("test_desk_bridge_snapshot ok");

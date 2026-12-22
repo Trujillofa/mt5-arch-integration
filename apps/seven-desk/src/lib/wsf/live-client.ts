@@ -883,7 +883,7 @@ function probeWsfFilePoll(): WsfLiveReport {
   const server = fileSnap.book?.broker || operator.mt5Server;
   return {
     source: "file-poll",
-    fetchedAt: new Date().toISOString(),
+    fetchedAt: fileSnap.fetchedAt ?? "",
     homepageOk: false,
     usedOfficialDemoCard: false,
     usedOperatorEnv: useOperator,
@@ -916,6 +916,8 @@ function probeWsfFilePoll(): WsfLiveReport {
     balance: live ? fileSnap.book?.balance ?? null : null,
     equity: live ? fileSnap.book?.equity ?? null : null,
     currency: live ? fileSnap.book?.currency ?? null : null,
+    snapshotComplete: fileSnap.snapshotComplete,
+    snapshotIssues: fileSnap.snapshotIssues,
   };
 }
 
@@ -1079,7 +1081,7 @@ export async function probeWsfLive(opts?: { poll?: boolean }): Promise<WsfLiveRe
 
   return {
     source: useOperator ? "operator-env" : WSF_HOME,
-    fetchedAt: new Date().toISOString(),
+    fetchedAt: fileSnap.fetchedAt ?? "",
     homepageOk,
     usedOfficialDemoCard,
     usedOperatorEnv: useOperator,
@@ -1112,6 +1114,8 @@ export async function probeWsfLive(opts?: { poll?: boolean }): Promise<WsfLiveRe
     balance: liveBalance?.balance ?? null,
     equity: liveBalance?.equity ?? null,
     currency: liveBalance?.currency ?? null,
+    snapshotComplete: fileSnap.snapshotComplete,
+    snapshotIssues: fileSnap.snapshotIssues,
   };
 }
 

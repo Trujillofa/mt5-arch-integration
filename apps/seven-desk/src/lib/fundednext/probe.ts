@@ -16,7 +16,7 @@ import {
   freshnessRejectNote,
   inspectBridgeFreshness,
 } from "@/lib/bridge-freshness";
-import { readOpenPositionsFromDirs, readPendingOrdersFromDirs } from "@/lib/bridge-orders-read";
+import { readBridgeSnapshotFromDirs } from "@/lib/bridge-orders-read";
 import type { FundedNextConnectionStatus, FundedNextLiveReport } from "@/lib/fundednext/types";
 
 interface Snapshot {
@@ -169,6 +169,7 @@ export function probeFundedNextLive(opts?: { poll?: boolean }): FundedNextLiveRe
     bridgeDirs,
     winePrefix: env.winePrefix,
   });
+  const snapshotRead = readBridgeSnapshotFromDirs(bridgeDirs, freshness);
   const fileBridgePresent = freshness.fileBridgePresent;
   const notes: string[] = [];
 
@@ -235,7 +236,7 @@ export function probeFundedNextLive(opts?: { poll?: boolean }): FundedNextLiveRe
 
   return {
     source: "operator-env",
-    fetchedAt: new Date().toISOString(),
+    fetchedAt: snapshotRead.fetchedAt ?? "",
     usedOperatorEnv: usedOperator,
     ordersPlaced: false,
     winePrefixPresent,
@@ -253,8 +254,10 @@ export function probeFundedNextLive(opts?: { poll?: boolean }): FundedNextLiveRe
     hasPassword: env.hasMt5Password,
     bookHonesty,
     fetchNotes: notes,
-    pendingOrders: readPendingOrdersFromDirs(bridgeDirs, freshness),
-    openPositions: readOpenPositionsFromDirs(bridgeDirs, freshness),
+    pendingOrders: snapshotRead.pendings,
+    openPositions: snapshotRead.positions,
+    snapshotComplete: snapshotRead.complete,
+    snapshotIssues: snapshotRead.issues,
     nextSecretNeeded: liveBalance
       ? null
       : env.hasMt5Password

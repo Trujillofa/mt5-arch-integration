@@ -75,6 +75,11 @@ function finiteOrNull(value: unknown): boolean {
   return value == null || (typeof value === "number" && Number.isFinite(value));
 }
 
+/** Millisecond epoch timestamps only; rejects NaN, zero, negatives, and seconds. */
+function validEpochMs(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1_000_000_000_000;
+}
+
 function validDestinationPosition(value: unknown): boolean {
   if (!isRecord(value)) return false;
   const ticket = value.ticket;
@@ -114,6 +119,7 @@ export function validateDestinationBrokerSnapshot(
   const identity = DESTINATION_IDENTITY[broker];
   if (!identity) return { ok: false, reason: "unknown_broker" };
   if (!isRecord(report)) return { ok: false, reason: "report_not_object" };
+  if (report.snapshotComplete !== true) return { ok: false, reason: "snapshot_incomplete" };
   if (report.connectionStatus !== "connected") return { ok: false, reason: "not_connected" };
   const login = report.login == null ? "" : String(report.login);
   if (login !== identity.login) return { ok: false, reason: "wrong_login" };
@@ -127,11 +133,20 @@ export function validateDestinationBrokerSnapshot(
   if (!Number.isFinite(fetchedMs)) return { ok: false, reason: "invalid_fetched_at" };
   const nowMs = options.nowMs ?? Date.now();
   const maxAgeMs = options.maxAgeMs ?? DESTINATION_SNAPSHOT_MAX_AGE_MS;
+  if (!validEpochMs(nowMs)) return { ok: false, reason: "invalid_now" };
+  if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) {
+    return { ok: false, reason: "invalid_max_age" };
+  }
   if (nowMs - fetchedMs > maxAgeMs || fetchedMs - nowMs > maxAgeMs) {
     return { ok: false, reason: "stale_snapshot" };
   }
-  if (options.notBeforeMs != null && fetchedMs <= options.notBeforeMs) {
-    return { ok: false, reason: "pre_dispatch_snapshot" };
+  if (options.notBeforeMs != null) {
+    if (!validEpochMs(options.notBeforeMs) || options.notBeforeMs > nowMs) {
+      return { ok: false, reason: "invalid_dispatched_at" };
+    }
+    if (fetchedMs <= options.notBeforeMs) {
+      return { ok: false, reason: "pre_dispatch_snapshot" };
+    }
   }
   if (!Array.isArray(report.openPositions)) {
     return { ok: false, reason: "missing_open_positions" };
@@ -271,7 +286,7 @@ export async function reconcileFollowObligation(
 ): Promise<FollowReconcileOutcome> {
   if (!probeBroker) return { status: "unavailable" };
   if (obligation.ticket == null) return { status: "unavailable" };
-  if (obligation.dispatchedAt == null) return { status: "unavailable" };
+  if (!validEpochMs(obligation.dispatchedAt)) return { status: "unavailable" };
   let raw: unknown;
   try {
     raw = await probeBroker(obligation.broker);
@@ -315,7 +330,7 @@ export async function reconcileFollowObligation(
 export async function probeDestinationBroker(broker: LiveBroker): Promise<unknown> {
   if (broker === "ftmo" || broker === "alphacapital") return null;
   try {
-    const response = await fetch(`/api/${broker}/probe`, { cache: "no-store" });
+    const response = await fetch(`/api/${broker}/probe?poll=1`, { cache: "no-store" });
     if (!response.ok) return null;
     return await response.json();
   } catch {
@@ -703,6 +718,7 @@ export async function executeFtmoFollowPlan(
       if (!row.liveBroker) continue;
       const broker = row.liveBroker;
       const symbol = broker === "wsf" && row.symbol === "EURUSD" ? "EURUSDc" : row.symbol;
+      const dispatchStartedAt = port.now?.() ?? Date.now();
       const cancelled = await port.postOrder(broker, "cancel", {
         symbol,
         side: row.side,
@@ -755,7 +771,7 @@ export async function executeFtmoFollowPlan(
           attempts: (book.get(key)?.attempts ?? 0) + 1,
           updatedAt: now,
           generation: null,
-          dispatchedAt: now,
+          dispatchedAt: dispatchStartedAt,
         });
         continue;
       }

@@ -94,6 +94,8 @@ export interface WsfLiveReport {
   balance: number | null;
   equity: number | null;
   currency: string | null;
+  snapshotComplete: boolean;
+  snapshotIssues: string[];
 }
 
 export type WsfLiveOrderAction = "scratch" | "open" | "close" | "cancel" | "modify";
