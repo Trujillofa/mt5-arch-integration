@@ -13,15 +13,19 @@ Usage:
     python3 scripts/disable_terminal_sounds.py --apply --prefix ~/.mt5-ftmo
 
 Exit codes: 0 when every inspected config is silent; 1 when --check finds sound
-events enabled; 2 on usage/filesystem errors.
+events enabled; 2 on usage, filesystem, or ambiguous-config errors.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import os
 import re
 import shutil
+import stat
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -50,10 +54,10 @@ Trailing StopEnable=0
 Testing Finished=expert.wav
 Testing FinishedEnable=0"""
 
-SECTION_RE = re.compile(r"^\[(?P<name>[^\]]+)\]\s*$", re.IGNORECASE)
-EVENTS_HEADER_RE = re.compile(r"^\[Events\]\s*$", re.IGNORECASE)
-NOTIFICATION_HEADER_RE = re.compile(r"^\[Notification\]\s*$", re.IGNORECASE)
-EVENT_FLAG_RE = re.compile(r"^(?P<key>.+?Enable)=(?P<value>.*)$", re.IGNORECASE)
+SECTION_RE = re.compile(r"^\s*\[(?P<name>[^\]]+)\]\s*$", re.IGNORECASE)
+HEADER_LIKE_RE = re.compile(r"^\s*\[[^\]]*\]")
+EVENTS_HEADER_RE = re.compile(r"^\s*\[Events\]\s*$", re.IGNORECASE)
+NOTIFICATION_HEADER_RE = re.compile(r"^\s*\[Notification\]\s*$", re.IGNORECASE)
 
 
 def decode_common_ini(raw: bytes) -> tuple[str, str]:
@@ -75,9 +79,45 @@ def encode_common_ini(text: str, encoding: str) -> bytes:
     return normalized.encode("utf-8")
 
 
+def normalize_section_spacing(lines: list[str]) -> list[str]:
+    """Keep exactly one blank line before each section header; trim trailing blanks."""
+    out: list[str] = []
+    for line in lines:
+        if SECTION_RE.match(line) and out:
+            while out and not out[-1].strip():
+                out.pop()
+            out.append("")
+        out.append(line)
+    while out and not out[-1].strip():
+        out.pop()
+    return out
+
+
+def validate_common_ini(text: str) -> None:
+    """Reject ambiguous configs before any write."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    events = 0
+    in_events = False
+    for line in normalized.split("\n"):
+        if HEADER_LIKE_RE.match(line) and not SECTION_RE.match(line):
+            raise ValueError(f"ambiguous section header: {line!r}")
+        if SECTION_RE.match(line):
+            if EVENTS_HEADER_RE.match(line):
+                events += 1
+                in_events = True
+            else:
+                in_events = False
+            continue
+        if in_events and line.strip() and "=" not in line:
+            raise ValueError(f"malformed [Events] line: {line!r}")
+    if events > 1:
+        raise ValueError("multiple [Events] sections")
+
+
 def disable_event_sounds(text: str) -> tuple[str, bool]:
     """Return text with one fully disabled [Events] section and whether it changed."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    validate_common_ini(normalized)
     lines = normalized.split("\n")
     out: list[str] = []
     inserted = False
@@ -104,10 +144,9 @@ def disable_event_sounds(text: str) -> tuple[str, bool]:
         if out:
             out.append("")
         out.extend(EVENTS_SECTION.split("\n"))
-    updated = "\n".join(out)
-    if not updated.endswith("\n"):
-        updated += "\n"
-    changed = updated.replace("\r\n", "\n").replace("\r", "\n") != normalized
+    out = normalize_section_spacing(out)
+    updated = "\n".join(out) + "\n"
+    changed = updated != normalized
     return updated, changed
 
 
@@ -135,12 +174,16 @@ def events_status(text: str) -> tuple[bool, int, bool]:
     return master, enabled_flags, has_events
 
 
-def iter_common_ini(prefixes: list[Path]) -> list[Path]:
-    files: list[Path] = []
+def iter_common_ini(prefixes: list[Path]) -> list[tuple[Path, Path]]:
+    files: dict[Path, tuple[Path, Path]] = {}
     for prefix in prefixes:
-        files.extend(sorted(prefix.glob("drive_c/Program Files/*/Config/common.ini")))
-        files.extend(sorted(prefix.glob("drive_c/Program Files/*/*/Config/common.ini")))
-    return sorted(set(files))
+        base = prefix / "drive_c" / "Program Files"
+        if not base.is_dir():
+            continue
+        for path in base.rglob("Config/common.ini"):
+            if path.is_file():
+                files[path.resolve()] = (prefix, path)
+    return sorted(files.values(), key=lambda item: (item[0].name, str(item[1])))
 
 
 def default_prefixes() -> list[Path]:
@@ -150,14 +193,85 @@ def default_prefixes() -> list[Path]:
     )
 
 
-def backup_filename(path: Path, stamp: int) -> str:
-    # path = <prefix>/drive_c/Program Files/<terminal>/Config/common.ini
-    prefix = path.parents[4].name if len(path.parents) > 4 else "prefix"
-    terminal = path.parents[1].name if len(path.parents) > 1 else "terminal"
-    return f"{prefix}__{terminal}__{stamp}-common.ini"
+def backup_filename(prefix: Path, path: Path, stamp: int) -> str:
+    """Prefix- and path-aware backup name; nested installs cannot collide."""
+    try:
+        rel = path.relative_to(prefix)
+    except ValueError:
+        rel = Path(path.name)
+    identity = "__".join(rel.parts)
+    return f"{prefix.name}__{identity}__{stamp}.bak"
 
 
-def apply_file(path: Path, *, dry_run: bool, backup_dir: Path | None) -> bool:
+def unique_backup_path(directory: Path, filename: str) -> Path:
+    candidate = directory / filename
+    counter = 1
+    while candidate.exists() or candidate.is_symlink():
+        candidate = directory / f"{filename}.{counter}"
+        counter += 1
+    return candidate
+
+
+def write_unique_backup(source: Path, backup_dir: Path, filename: str) -> Path:
+    """Create a backup without overwriting existing files or following symlinks."""
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    data = source.read_bytes()
+    mode = stat.S_IMODE(source.stat().st_mode)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    counter = 0
+    while True:
+        candidate = backup_dir / (filename if counter == 0 else f"{filename}.{counter}")
+        counter += 1
+        try:
+            fd = os.open(candidate, flags, mode)
+        except FileExistsError:
+            continue
+        break
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        shutil.copystat(source, candidate, follow_symlinks=False)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(candidate)
+        raise
+    return candidate
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Replace path atomically without truncating it on an interrupted write."""
+    if path.is_symlink():
+        raise ValueError(f"refusing to replace symlink: {path}")
+    existing = path.stat()
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_name, stat.S_IMODE(existing.st_mode))
+        with contextlib.suppress(PermissionError):
+            os.chown(tmp_name, existing.st_uid, existing.st_gid)
+        os.replace(tmp_name, path)
+        try:
+            dir_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def apply_file(path: Path, prefix: Path, *, dry_run: bool, backup_dir: Path | None) -> bool:
     raw = path.read_bytes()
     text, encoding = decode_common_ini(raw)
     updated, changed = disable_event_sounds(text)
@@ -165,9 +279,8 @@ def apply_file(path: Path, *, dry_run: bool, backup_dir: Path | None) -> bool:
         return False
     if not dry_run:
         if backup_dir is not None:
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, backup_dir / backup_filename(path, time.time_ns()))
-        path.write_bytes(encode_common_ini(updated, encoding))
+            write_unique_backup(path, backup_dir, backup_filename(prefix, path, time.time_ns()))
+        atomic_write_bytes(path, encode_common_ini(updated, encoding))
     return True
 
 
@@ -194,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.check and not args.apply:
         parser.error("pass --check or --apply")
 
-    prefixes = args.prefix or default_prefixes()
+    prefixes = [path.expanduser().resolve() for path in (args.prefix or default_prefixes())]
     files = iter_common_ini(prefixes)
     if not files:
         print("no common.ini files found", file=sys.stderr)
@@ -202,25 +315,33 @@ def main(argv: list[str] | None = None) -> int:
 
     noisy = 0
     changed = 0
-    for path in files:
-        text, _ = decode_common_ini(path.read_bytes())
-        master, flags, has_events = events_status(text)
-        noisy_here = not has_events or master or flags > 0
-        noisy += int(noisy_here)
-        if args.apply:
-            did = apply_file(path, dry_run=False, backup_dir=args.backup_dir)
-            changed += int(did)
-            print(f"{'updated' if did else 'already-silent'}: {path}")
-        else:
-            print(
-                f"{'SOUND-ON' if noisy_here else 'silent'}: {path} "
-                f"(section={'yes' if has_events else 'missing'}, "
-                f"Enable={'1' if master else '0'}, event_flags_on={flags})"
-            )
+    errors = 0
+    for prefix, path in files:
+        try:
+            text, _ = decode_common_ini(path.read_bytes())
+            validate_common_ini(text)
+            master, flags, has_events = events_status(text)
+            noisy_here = not has_events or master or flags > 0
+            noisy += int(noisy_here)
+            if args.apply:
+                did = apply_file(path, prefix, dry_run=False, backup_dir=args.backup_dir)
+                changed += int(did)
+                print(f"{'updated' if did else 'already-silent'}: {path}")
+            else:
+                print(
+                    f"{'SOUND-ON' if noisy_here else 'silent'}: {path} "
+                    f"(section={'yes' if has_events else 'missing'}, "
+                    f"Enable={'1' if master else '0'}, event_flags_on={flags})"
+                )
+        except (OSError, UnicodeError, ValueError) as exc:
+            errors += 1
+            print(f"ERROR: {path}: {exc}", file=sys.stderr)
     if args.apply:
         print(f"updated {changed} of {len(files)} common.ini file(s)")
-        return 0
+        return 2 if errors else 0
     print(f"{noisy} of {len(files)} common.ini file(s) have sound events enabled")
+    if errors:
+        return 2
     return 1 if noisy else 0
 
 
