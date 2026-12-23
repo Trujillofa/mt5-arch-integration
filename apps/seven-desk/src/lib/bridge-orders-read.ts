@@ -74,9 +74,18 @@ export function readBridgeSnapshotFromDirs(
     if (ordersList === null) issues.push("orders_unreadable");
     if (positionsList !== null && ordersList !== null) {
       const oldestMs = Math.min(positionsMtime!, ordersMtime!);
+      const positions = parseOpenPositions({ positions: positionsList });
+      const pendings = parsePendingOrders({ orders: ordersList });
+      if (
+        positions.length !== positionsList.length ||
+        pendings.length !== ordersList.length
+      ) {
+        issues.push("malformed_snapshot_rows");
+        continue;
+      }
       return {
-        positions: parseOpenPositions({ positions: positionsList }),
-        pendings: parsePendingOrders({ orders: ordersList }),
+        positions,
+        pendings,
         complete: true,
         issues: [],
         fetchedAt: new Date(oldestMs).toISOString(),

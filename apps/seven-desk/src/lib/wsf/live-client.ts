@@ -1020,6 +1020,11 @@ export async function probeWsfLive(opts?: { poll?: boolean }): Promise<WsfLiveRe
     meta.books
   );
   const openPositions = [...fileSnap.positions, ...archCli.positions, ...connect.positions];
+  const mixedPositionSources = archCli.positions.length + connect.positions.length > 0;
+  const provenanceComplete = fileSnap.snapshotComplete && !mixedPositionSources;
+  const snapshotIssues = mixedPositionSources
+    ? [...fileSnap.snapshotIssues, "mixed_snapshot_sources"]
+    : fileSnap.snapshotIssues;
   const recentDeals = [...fileSnap.deals, ...archCli.deals, ...connect.deals];
   const fetchNotes = [
     useOperator
@@ -1081,7 +1086,7 @@ export async function probeWsfLive(opts?: { poll?: boolean }): Promise<WsfLiveRe
 
   return {
     source: useOperator ? "operator-env" : WSF_HOME,
-    fetchedAt: fileSnap.fetchedAt ?? "",
+    fetchedAt: provenanceComplete ? fileSnap.fetchedAt ?? "" : "",
     homepageOk,
     usedOfficialDemoCard,
     usedOperatorEnv: useOperator,
@@ -1114,8 +1119,8 @@ export async function probeWsfLive(opts?: { poll?: boolean }): Promise<WsfLiveRe
     balance: liveBalance?.balance ?? null,
     equity: liveBalance?.equity ?? null,
     currency: liveBalance?.currency ?? null,
-    snapshotComplete: fileSnap.snapshotComplete,
-    snapshotIssues: fileSnap.snapshotIssues,
+    snapshotComplete: provenanceComplete,
+    snapshotIssues,
   };
 }
 

@@ -36,6 +36,7 @@ export type DestinationSnapshotValidation =
   | { ok: false; reason: string };
 
 const DESTINATION_SNAPSHOT_MAX_AGE_MS = 30_000;
+const DESTINATION_FUTURE_TOLERANCE_MS = 2_000;
 
 interface DestinationIdentity {
   login: string;
@@ -137,8 +138,11 @@ export function validateDestinationBrokerSnapshot(
   if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) {
     return { ok: false, reason: "invalid_max_age" };
   }
-  if (nowMs - fetchedMs > maxAgeMs || fetchedMs - nowMs > maxAgeMs) {
+  if (nowMs - fetchedMs > maxAgeMs) {
     return { ok: false, reason: "stale_snapshot" };
+  }
+  if (fetchedMs - nowMs > DESTINATION_FUTURE_TOLERANCE_MS) {
+    return { ok: false, reason: "future_snapshot" };
   }
   if (options.notBeforeMs != null) {
     if (!validEpochMs(options.notBeforeMs) || options.notBeforeMs > nowMs) {

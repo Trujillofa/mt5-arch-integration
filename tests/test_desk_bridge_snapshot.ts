@@ -53,6 +53,42 @@ assert.equal(malformed.complete, false);
 assert.equal(malformed.fetchedAt, null);
 assert.ok(malformed.issues.includes("orders_unreadable"));
 
+writeFileSync(positionsPath, JSON.stringify({ positions: [null] }));
+writeFileSync(ordersPath, JSON.stringify({ orders: [] }));
+utimesSync(positionsPath, new Date(oldest), new Date(oldest));
+utimesSync(ordersPath, new Date(newer), new Date(newer));
+const malformedPositionRow = readBridgeSnapshotFromDirs([dir]);
+assert.equal(malformedPositionRow.complete, false);
+assert.equal(malformedPositionRow.fetchedAt, null);
+assert.ok(malformedPositionRow.issues.includes("malformed_snapshot_rows"));
+
+writeFileSync(
+  positionsPath,
+  JSON.stringify({
+    positions: [
+      {
+        ticket: 42,
+        symbol: "EURUSD",
+        side: "buy",
+        volume: 0.01,
+        open_price: 1.08,
+        stop_loss: 1.0,
+        take_profit: 3.0,
+        profit: 0,
+        magic: 0,
+        status: "open",
+      },
+    ],
+  })
+);
+writeFileSync(ordersPath, JSON.stringify({ orders: [{}] }));
+utimesSync(positionsPath, new Date(oldest), new Date(oldest));
+utimesSync(ordersPath, new Date(newer), new Date(newer));
+const malformedPendingRow = readBridgeSnapshotFromDirs([dir]);
+assert.equal(malformedPendingRow.complete, false);
+assert.equal(malformedPendingRow.fetchedAt, null);
+assert.ok(malformedPendingRow.issues.includes("malformed_snapshot_rows"));
+
 writeFileSync(ordersPath, JSON.stringify({ orders: [] }));
 utimesSync(ordersPath, new Date(newer), new Date(newer));
 const nowMs = oldest + 5_000;
@@ -113,6 +149,14 @@ assert.deepEqual(
     nowMs: Number.NaN,
   }),
   { ok: false, reason: "invalid_now" }
+);
+assert.deepEqual(
+  validateDestinationBrokerSnapshot(
+    "wsf",
+    { ...validReport, fetchedAt: new Date(nowMs + 5_000).toISOString() },
+    { nowMs }
+  ),
+  { ok: false, reason: "future_snapshot" }
 );
 assert.deepEqual(
   validateDestinationBrokerSnapshot(

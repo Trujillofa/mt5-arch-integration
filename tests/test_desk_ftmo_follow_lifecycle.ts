@@ -1180,4 +1180,65 @@ for (const invalid of [Number.NaN, 0, -1, Number.NEGATIVE_INFINITY, 1_700_000_00
   assert.deepEqual(result, { status: "unavailable" }, `invalid dispatchedAt ${invalid}`);
 }
 
+// R20: incomplete/malformed destination evidence cannot confirm close or cancel.
+{
+  let probe: unknown = destinationReport([], [], {
+    snapshotComplete: false,
+    snapshotIssues: ["malformed_snapshot_rows"],
+  });
+  let firstAttempt = true;
+  const closeHarness = makeFollowHarness({
+    initialDesk: deskWithLegs([
+      slaveLeg("leg_wsf", "wsf", ACCOUNT_IDS.wsf, "grp_follow_42", 742, 1.0, 3.0),
+    ]),
+    postOrder: async () => {
+      if (firstAttempt) {
+        firstAttempt = false;
+        return failResult("timeout", "close deadline");
+      }
+      return okResult();
+    },
+    probeBroker: async () => probe,
+  });
+  const emptyReport = reportWithLevels(1.0, 3.0, true);
+  await closeHarness.run(emptyReport);
+  assert.equal(closeHarness.calls.length, 1, "R20 close timeout dispatched");
+  await closeHarness.run(emptyReport);
+  assert.equal(closeHarness.calls.length, 1, "R20 malformed close evidence cannot confirm");
+  assert.ok(
+    closeHarness.desk.positions.some((r) => r.id === "leg_wsf"),
+    "R20 malformed close keeps row"
+  );
+  assert.equal(
+    closeHarness.session.obligations.get("close:leg_wsf")?.status,
+    "timeout",
+    "R20 close obligation preserved"
+  );
+
+  const cancelHarness = makeFollowHarness({
+    initialDesk: deskWithLegs([
+      slaveLeg("leg_pending", "wsf", ACCOUNT_IDS.wsf, "grp_follow_42", 743, 1.0, 3.0, {
+        pending: true,
+        orderType: "buy_limit",
+      }),
+    ]),
+    postOrder: async () => failResult("timeout", "cancel deadline"),
+    probeBroker: async () => probe,
+  });
+  await cancelHarness.run(emptyReport);
+  assert.equal(cancelHarness.calls.length, 1, "R20 cancel timeout dispatched");
+  await cancelHarness.run(emptyReport);
+  assert.equal(cancelHarness.calls.length, 1, "R20 malformed cancel evidence cannot confirm");
+  assert.ok(
+    cancelHarness.desk.positions.some((r) => r.id === "leg_pending"),
+    "R20 malformed cancel keeps row"
+  );
+  assert.equal(
+    cancelHarness.session.obligations.get("cancel:leg_pending")?.status,
+    "timeout",
+    "R20 cancel obligation preserved"
+  );
+  probe = null;
+}
+
 console.log("test_desk_ftmo_follow_lifecycle ok");
