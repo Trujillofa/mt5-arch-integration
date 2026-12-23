@@ -1022,10 +1022,6 @@ export async function probeWsfLive(opts?: { poll?: boolean }): Promise<WsfLiveRe
   );
   const openPositions = [...fileSnap.positions, ...archCli.positions, ...connect.positions];
   const mixedPositionSources = archCli.positions.length + connect.positions.length > 0;
-  const provenanceComplete = fileSnap.snapshotComplete && !mixedPositionSources;
-  const snapshotIssues = mixedPositionSources
-    ? [...fileSnap.snapshotIssues, "mixed_snapshot_sources"]
-    : fileSnap.snapshotIssues;
   const recentDeals = [...fileSnap.deals, ...archCli.deals, ...connect.deals];
   const fetchNotes = [
     useOperator
@@ -1054,6 +1050,19 @@ export async function probeWsfLive(opts?: { poll?: boolean }): Promise<WsfLiveRe
   const liveBalance =
     books.find((book) => book.source === "mt5-env" && book.balance != null) ||
     books.find((book) => book.kind === "personal-env" && book.balance != null);
+  const identityFromFile = Boolean(
+    liveBalance &&
+      fileSnap.book &&
+      liveBalance.login === fileSnap.book.login &&
+      liveBalance.accountId === fileSnap.book.accountId
+  );
+  const provenanceComplete =
+    fileSnap.snapshotComplete && !mixedPositionSources && identityFromFile;
+  const snapshotIssues = [
+    ...fileSnap.snapshotIssues,
+    ...(mixedPositionSources ? ["mixed_snapshot_sources"] : []),
+    ...(identityFromFile ? [] : ["mixed_snapshot_identity"]),
+  ];
   const snapshotLogin = liveBalance?.login || fileSnap.book?.login || archCli.book?.login || mt5Login;
   const snapshotServer =
     liveBalance?.broker || fileSnap.book?.broker || archCli.book?.broker || mt5Server;

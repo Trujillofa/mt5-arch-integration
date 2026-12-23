@@ -85,6 +85,44 @@ function readArrayFile(path: string, key: "positions" | "orders"): unknown[] | n
   }
 }
 
+function validRawPosition(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  const ticket = asNumber(row.ticket);
+  return (
+    ticket != null &&
+    Number.isInteger(ticket) &&
+    ticket > 0 &&
+    typeof row.symbol === "string" &&
+    row.symbol.trim().length > 0 &&
+    (row.side === "buy" || row.side === "sell") &&
+    asNumber(row.volume) != null &&
+    asNumber(row.open_price ?? row.price) != null &&
+    asNumber(row.stop_loss ?? row.sl) != null &&
+    asNumber(row.take_profit ?? row.tp) != null
+  );
+}
+
+function validRawPending(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  const ticket = asNumber(row.ticket);
+  return (
+    ticket != null &&
+    Number.isInteger(ticket) &&
+    ticket > 0 &&
+    typeof row.symbol === "string" &&
+    row.symbol.trim().length > 0 &&
+    typeof row.type === "string" &&
+    row.type.trim().length > 0 &&
+    (row.side === "buy" || row.side === "sell") &&
+    asNumber(row.volume) != null &&
+    asNumber(row.price_open ?? row.price) != null &&
+    asNumber(row.stop_loss ?? row.sl) != null &&
+    asNumber(row.take_profit ?? row.tp) != null
+  );
+}
+
 /**
  * Read a complete positions + orders snapshot from one bridge dir. Missing,
  * malformed, or stale files are reported as incomplete rather than empty.
@@ -115,6 +153,10 @@ export function readBridgeSnapshotFromDirs(
     if (ordersList === null) issues.push("orders_unreadable");
     if (positionsList !== null && ordersList !== null) {
       const oldestMs = Math.min(positionsMtime!, ordersMtime!);
+      if (!positionsList.every(validRawPosition) || !ordersList.every(validRawPending)) {
+        issues.push("malformed_snapshot_rows");
+        continue;
+      }
       const positions = parseOpenPositions({ positions: positionsList });
       const pendings = parsePendingOrders({ orders: ordersList });
       if (

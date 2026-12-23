@@ -10,6 +10,7 @@ import {
   isAlreadyFlatReason,
   parseBridgeReadonly,
   parseBridgeVersion,
+  parseClientRequestId,
   resolveLimitPrice,
   versionAtLeast,
   deadlineExceeded,
@@ -849,5 +850,15 @@ assert.equal(
   }),
   null
 );
+
+assert.deepEqual(parseClientRequestId(undefined), { ok: true, id: null });
+assert.deepEqual(parseClientRequestId(""), { ok: true, id: null });
+assert.deepEqual(parseClientRequestId("desk-wsf-abc_1"), {
+  ok: true,
+  id: "desk-wsf-abc_1",
+});
+assert.equal(parseClientRequestId("bad id").ok, false);
+assert.equal(parseClientRequestId("a\nb").ok, false);
+assert.equal(parseClientRequestId("x".repeat(65)).ok, false);
 
 console.log("test_desk_live_order_guards.ts ok");

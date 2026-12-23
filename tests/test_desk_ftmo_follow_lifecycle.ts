@@ -1246,7 +1246,7 @@ for (const invalid of [Number.NaN, 0, -1, Number.NEGATIVE_INFINITY, 1_700_000_00
   const ackAt = new Date(NOW + 1).toISOString();
   const withAck = (requestId: string, fetchedAt = ackAt) =>
     destinationReport([], [], {
-      fetchedAt: ackAt,
+      fetchedAt: new Date(NOW + 2_000).toISOString(),
       orderResult: {
         requestId,
         ok: true,
@@ -1294,6 +1294,137 @@ for (const invalid of [Number.NaN, 0, -1, Number.NEGATIVE_INFINITY, 1_700_000_00
     { status: "unavailable" },
     "R21 missing ACK cannot confirm"
   );
+  assert.deepEqual(
+    await reconcileFollowObligation(
+      obligation,
+      async () => withAck("req-1", new Date(NOW + 5_000).toISOString()),
+      { nowMs: NOW }
+    ),
+    { status: "unavailable" },
+    "R21 future ACK cannot confirm"
+  );
+  const olderSnapshot = destinationReport([], [], {
+    fetchedAt: new Date(NOW + 1_000).toISOString(),
+    orderResult: {
+      requestId: "req-1",
+      ok: true,
+      stage: "close",
+      reason: "flat",
+      ticket: 742,
+      position: 742,
+      sl: null,
+      tp: null,
+      fetchedAt: new Date(NOW + 9_000).toISOString(),
+    },
+  });
+  assert.deepEqual(
+    await reconcileFollowObligation(obligation, async () => olderSnapshot, {
+      nowMs: NOW + 10_000,
+    }),
+    { status: "unavailable" },
+    "R21 snapshot older than ACK cannot confirm"
+  );
+
+  const replacedAck = destinationReport([], [], {
+    fetchedAt: new Date(NOW + 90_002).toISOString(),
+    orderResult: {
+      requestId: "req-other",
+      ok: true,
+      stage: "close",
+      reason: "other",
+      ticket: 999,
+      position: 999,
+      sl: null,
+      tp: null,
+      fetchedAt: new Date(NOW + 90_000).toISOString(),
+    },
+  });
+  assert.deepEqual(
+    await reconcileFollowObligation(obligation, async () => replacedAck, {
+      nowMs: NOW + 89_000,
+    }),
+    { status: "unavailable" },
+    "R21 replaced ACK waits for bounded fallback"
+  );
+  assert.deepEqual(
+    await reconcileFollowObligation(obligation, async () => replacedAck, {
+      nowMs: NOW + 90_003,
+    }),
+    { status: "confirmed", confirmedSl: null, confirmedTp: null },
+    "R21 bounded fallback uses the later snapshot"
+  );
+
+  const filledCancel = await reconcileFollowObligation(
+    {
+      kind: "cancel",
+      broker: "wsf",
+      ticket: 742,
+      dispatchedAt: NOW,
+      requestId: null,
+    } as never,
+    async () =>
+      destinationReport([
+        {
+          ticket: 742,
+          symbol: "EURUSD",
+          side: "buy",
+          volume: 0.01,
+          open_price: 1.08,
+          stop_loss: 1.0,
+          take_profit: 3.0,
+          profit: 0,
+          magic: 0,
+          status: "open",
+        },
+      ]),
+    { nowMs: NOW }
+  );
+  assert.deepEqual(
+    filledCancel,
+    { status: "filled", confirmedSl: 1.0, confirmedTp: 3.0 },
+    "R21 filled pending is not a confirmed cancel"
+  );
+}
+
+// R22: a timed-out cancel that filled is converted to a close, not confirmed.
+{
+  let attempts = 0;
+  const h = makeFollowHarness({
+    initialDesk: deskWithLegs([
+      slaveLeg("leg_pending", "wsf", ACCOUNT_IDS.wsf, "grp_follow_42", 743, 1.0, 3.0, {
+        pending: true,
+        orderType: "buy_limit",
+      }),
+    ]),
+    postOrder: async () => {
+      attempts += 1;
+      if (attempts === 1) return failResult("timeout", "cancel deadline");
+      return okResult();
+    },
+    probeBroker: async () =>
+      destinationReport([
+        {
+          ticket: 743,
+          symbol: "EURUSD",
+          side: "buy",
+          volume: 0.01,
+          open_price: 1.08,
+          stop_loss: 1.0,
+          take_profit: 3.0,
+          profit: 0,
+          magic: 0,
+          status: "open",
+        },
+      ]),
+  });
+  const emptyReport = reportWithLevels(1.0, 3.0, true);
+  await h.run(emptyReport);
+  assert.equal(h.calls.length, 1, "R22 cancel timeout dispatched");
+  await h.run(emptyReport);
+  assert.equal(h.calls.length, 2, "R22 filled pending dispatches a close");
+  assert.equal(h.calls[1]?.action, "close", "R22 conversion uses close action");
+  assert.ok(!h.desk.positions.some((r) => r.id === "leg_pending"), "R22 filled row closed");
+  assert.equal(h.session.obligations.all().length, 0, "R22 obligations resolved");
 }
 
 console.log("test_desk_ftmo_follow_lifecycle ok");

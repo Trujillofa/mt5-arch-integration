@@ -259,6 +259,11 @@ async function closeLiveGroup(
   }
 }
 
+function newDeskRequestId(broker: LiveBroker): string {
+  const rand = Math.random().toString(36).slice(2, 12);
+  return `desk-${broker}-${Date.now().toString(36)}-${rand}`.slice(0, 64);
+}
+
 async function postLiveOrder(
   broker: LiveBroker,
   action: "open" | "close" | "cancel" | "modify",
@@ -275,13 +280,14 @@ async function postLiveOrder(
   }
 ): Promise<LiveOrderResult> {
   const started = Date.now();
+  const requestId = newDeskRequestId(broker);
   if (COPY_FANOUT_SKIP.has(broker)) {
     const blocked = alphaModifyBlocked(broker, action);
     return {
       ok: false,
       source: "seven-desk",
       endpoint: endpointFor(broker, action === "modify" ? "modify" : "open"),
-      requestId: "",
+      requestId,
       stage: blocked?.stage ?? "skip",
       reason: blocked?.reason ?? "alpha capital is fetch-only — not copied",
       login: null,
@@ -305,6 +311,7 @@ async function postLiveOrder(
       body: JSON.stringify({
         live: true,
         confirm: input.confirm,
+        request_id: requestId,
         action,
         order_type: action === "open" ? orderType : undefined,
         symbol: input.symbol,
@@ -319,7 +326,11 @@ async function postLiveOrder(
       }),
     });
     const payload = (await response.json()) as LiveOrderResult;
-    return { ...payload, holdMs: payload.holdMs ?? Date.now() - started };
+    return {
+      ...payload,
+      requestId: payload.requestId || requestId,
+      holdMs: payload.holdMs ?? Date.now() - started,
+    };
   } catch (caught) {
     const timedOut =
       caught instanceof Error && (caught.name === "TimeoutError" || caught.name === "AbortError");
@@ -327,7 +338,7 @@ async function postLiveOrder(
       ok: false,
       source: "seven-desk",
       endpoint,
-      requestId: "",
+      requestId,
       stage: timedOut ? "timeout" : action,
       reason: timedOut
         ? "client deadline — live order route returned no JSON"

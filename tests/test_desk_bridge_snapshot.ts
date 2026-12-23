@@ -94,6 +94,56 @@ writeFileSync(
         side: "buy",
         volume: 0.01,
         open_price: 1.08,
+        stop_loss: "garbage",
+        take_profit: 3.0,
+        profit: 0,
+        magic: 0,
+        status: "open",
+      },
+    ],
+  })
+);
+writeFileSync(ordersPath, JSON.stringify({ orders: [] }));
+utimesSync(positionsPath, new Date(oldest), new Date(oldest));
+utimesSync(ordersPath, new Date(newer), new Date(newer));
+const malformedPositionField = readBridgeSnapshotFromDirs([dir]);
+assert.equal(malformedPositionField.complete, false);
+assert.equal(malformedPositionField.fetchedAt, null);
+assert.ok(malformedPositionField.issues.includes("malformed_snapshot_rows"));
+
+writeFileSync(
+  positionsPath,
+  JSON.stringify({
+    positions: [
+      {
+        ticket: 42,
+        symbol: "EURUSD",
+        side: "buy",
+        volume: 0.01,
+        open_price: 1.08,
+        take_profit: 3.0,
+        profit: 0,
+        magic: 0,
+        status: "open",
+      },
+    ],
+  })
+);
+const missingPositionField = readBridgeSnapshotFromDirs([dir]);
+assert.equal(missingPositionField.complete, false);
+assert.equal(missingPositionField.fetchedAt, null);
+assert.ok(missingPositionField.issues.includes("malformed_snapshot_rows"));
+
+writeFileSync(
+  positionsPath,
+  JSON.stringify({
+    positions: [
+      {
+        ticket: 42,
+        symbol: "EURUSD",
+        side: "buy",
+        volume: 0.01,
+        open_price: 1.08,
         stop_loss: 1.0,
         take_profit: 3.0,
         profit: 0,

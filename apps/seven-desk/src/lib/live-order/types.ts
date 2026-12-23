@@ -48,6 +48,7 @@ export interface LiveOrderResult {
 export interface LiveOrderInput {
   live: unknown;
   confirm: unknown;
+  request_id?: unknown;
   action?: unknown;
   order_type?: unknown;
   symbol?: unknown;

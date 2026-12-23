@@ -253,6 +253,20 @@ function parseNumberField(
   return { ok: true, value: parsed };
 }
 
+export function parseClientRequestId(
+  value: unknown
+): { ok: true; id: string | null } | { ok: false; reason: string } {
+  if (value == null || value === "") return { ok: true, id: null };
+  const id = asString(value).trim();
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+    return {
+      ok: false,
+      reason: "request_id must be 1-64 characters of letters, digits, underscore, or hyphen",
+    };
+  }
+  return { ok: true, id };
+}
+
 export function parseLiveOrderRequest(input: {
   body: LiveOrderInput;
   expectedConfirm: string;

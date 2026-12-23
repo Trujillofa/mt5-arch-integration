@@ -43,6 +43,7 @@ export type DestinationSnapshotValidation =
 
 const DESTINATION_SNAPSHOT_MAX_AGE_MS = 30_000;
 const DESTINATION_FUTURE_TOLERANCE_MS = 2_000;
+const DESTINATION_ACK_FALLBACK_MS = 90_000;
 
 interface DestinationIdentity {
   login: string;
@@ -313,6 +314,7 @@ export function classifyFollowDispatch(
 export type FollowReconcileOutcome =
   | { status: "confirmed"; confirmedSl: number | null; confirmedTp: number | null }
   | { status: "still_needed"; confirmedSl: number | null; confirmedTp: number | null }
+  | { status: "filled"; confirmedSl: number | null; confirmedTp: number | null }
   | { status: "position_gone" }
   | { status: "unavailable" };
 
@@ -344,15 +346,21 @@ export async function reconcileFollowObligation(
   const nowMs = options.nowMs ?? Date.now();
   const snapshotMs = Date.parse(snapshot.fetchedAt);
   if (!validEpochMs(snapshotMs)) return { status: "unavailable" };
+  const ack = snapshot.orderResult;
   if (obligation.requestId) {
-    const ack = snapshot.orderResult;
-    if (!ack || ack.requestId !== obligation.requestId) return { status: "unavailable" };
-    const ackMs = Date.parse(ack.fetchedAt);
-    if (
-      !validEpochMs(ackMs) ||
-      ackMs <= obligation.dispatchedAt ||
-      ackMs - nowMs > DESTINATION_FUTURE_TOLERANCE_MS
-    ) {
+    if (ack && ack.requestId === obligation.requestId) {
+      const ackMs = Date.parse(ack.fetchedAt);
+      if (
+        !validEpochMs(ackMs) ||
+        ackMs <= obligation.dispatchedAt ||
+        ackMs - nowMs > DESTINATION_FUTURE_TOLERANCE_MS
+      ) {
+        return { status: "unavailable" };
+      }
+      if (snapshotMs <= ackMs) return { status: "unavailable" };
+    } else if (nowMs - obligation.dispatchedAt < DESTINATION_ACK_FALLBACK_MS) {
+      // One result slot per broker: a newer request can replace our ACK.
+      // Wait for the bounded fallback rather than confirming from stale evidence.
       return { status: "unavailable" };
     }
   }
@@ -367,10 +375,20 @@ export async function reconcileFollowObligation(
     return { status: "still_needed", confirmedSl: sl, confirmedTp: tp };
   }
   if (obligation.kind === "cancel") {
+    const live = snapshot.positions.find((row) => row.ticket === obligation.ticket);
+    if (live) {
+      return {
+        status: "filled",
+        confirmedSl: followLevelValue(live.sl),
+        confirmedTp: followLevelValue(live.tp),
+      };
+    }
     const stillThere = snapshot.pendings.some((row) => row.ticket === obligation.ticket);
-    return stillThere
-      ? { status: "still_needed", confirmedSl: null, confirmedTp: null }
-      : { status: "confirmed", confirmedSl: null, confirmedTp: null };
+    if (stillThere) return { status: "still_needed", confirmedSl: null, confirmedTp: null };
+    if (ack && ack.requestId === obligation.requestId && ack.ok === false) {
+      return { status: "still_needed", confirmedSl: null, confirmedTp: null };
+    }
+    return { status: "confirmed", confirmedSl: null, confirmedTp: null };
   }
   const stillThere = snapshot.positions.some((row) => row.ticket === obligation.ticket);
   if (!stillThere) return { status: "confirmed", confirmedSl: null, confirmedTp: null };
@@ -571,14 +589,14 @@ async function closeFollowGroup(
     .positions.filter((row) => row.liveBroker != null && row.groupId === groupId);
   for (const row of targets) {
     if (!row.liveBroker) continue;
-    const kind = row.livePending ? "cancel" : "close";
+    let kind: "close" | "cancel" = row.livePending ? "cancel" : "close";
     const label = `follow · FTMO ticket ${masterTicket ?? row.liveOrder ?? "—"}`;
     if (COPY_FANOUT_SKIP.has(row.liveBroker) || row.liveBroker === "ftmo") {
       book.resolveRow(row.id);
       port.dropLiveDeskRow(row.id, `${label} · ${kind} local`, kind);
       continue;
     }
-    const key = followObligationKey(kind, row.id);
+    let key = followObligationKey(kind, row.id);
     const existing = book.get(key);
     if (existing?.status === "timeout") {
       const reconciled = await reconcileFollowObligation(existing, port.probeBroker, {
@@ -590,6 +608,10 @@ async function closeFollowGroup(
           updatedAt: port.now?.() ?? Date.now(),
           reason: `${existing.broker} ${kind} timed out — destination confirmation pending`,
         });
+        port.setActionError(
+          `follow · FTMO ticket ${masterTicket ?? row.liveOrder ?? "—"} · ${existing.broker} ${kind} confirmation pending`
+        );
+        if (!isStillArmed()) return;
         continue;
       }
       if (!isStillArmed()) return;
@@ -601,6 +623,13 @@ async function closeFollowGroup(
       if (reconciled.status === "position_gone") {
         book.resolve(key);
         continue;
+      }
+      if (reconciled.status === "filled") {
+        // The pending order filled instead of cancelling. Convert the cancel
+        // obligation into a close obligation and dispatch the close now.
+        book.resolve(key);
+        kind = "close";
+        key = followObligationKey(kind, row.id);
       }
       // still_needed: the position/pending still exists at the destination → retry.
     }
@@ -617,7 +646,7 @@ async function closeFollowGroup(
       symbol: row.symbol,
       side: row.side,
       lots: row.lots,
-      livePending: Boolean(row.livePending),
+      livePending: kind === "cancel" && Boolean(row.livePending),
       desiredSl: null as number | null,
       desiredTp: null as number | null,
       confirmedSl: followLevelValue(row.sl),
