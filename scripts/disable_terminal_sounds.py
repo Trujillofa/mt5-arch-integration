@@ -7,6 +7,11 @@ connection changes, alerts, and EA trade events. This helper rewrites only the
 ``[Events]`` section, preserves every other setting, and keeps the UTF-16LE
 encoding MT5 expects.
 
+Safety: ``--apply`` refuses a prefix whose ``terminal64.exe`` is running unless
+``--allow-running`` is passed. An external editor can still write in the small
+window between the identity check and ``os.replace``; for guaranteed safety,
+stop all writers before applying.
+
 Usage:
     python3 scripts/disable_terminal_sounds.py --check
     python3 scripts/disable_terminal_sounds.py --apply
