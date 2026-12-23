@@ -88,7 +88,17 @@ def test_ambiguous_header_is_rejected_before_writing() -> None:
 
 def test_duplicate_events_sections_are_rejected() -> None:
     with pytest.raises(ValueError, match="multiple \\[Events\\] sections"):
-        dts.disable_event_sounds("[Events]\nEnable=1\n[Common]\nLogin=1\n[Events]\nEnable=1\n")
+        dts.disable_event_sounds("[Events]\nEnable=1\n[Common]\nLogin=1\n[Events]\nAlertEnable=0\n")
+
+
+def test_duplicate_enable_key_is_rejected() -> None:
+    with pytest.raises(ValueError, match="duplicate \\[Events\\] Enable key"):
+        dts.disable_event_sounds("[Events]\nEnable=1\nEnable=0\n")
+
+
+def test_unrecognized_enable_value_is_rejected() -> None:
+    with pytest.raises(ValueError, match="unrecognized \\[Events\\] Enable value"):
+        dts.disable_event_sounds("[Events]\nEnable=01\n")
 
 
 def test_malformed_event_line_is_rejected() -> None:
@@ -238,6 +248,23 @@ def test_apply_file_silent_config_is_not_rewritten(tmp_path: Path) -> None:
 
 def test_cli_bad_prefix_returns_error(tmp_path: Path) -> None:
     assert dts.main(["--check", "--prefix", str(tmp_path / "missing")]) == 2
+
+
+def test_cli_refuses_apply_while_terminal_is_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prefix = tmp_path / ".mt5-running"
+    config = prefix / "drive_c/Program Files/Running Terminal/Config/common.ini"
+    config.parent.mkdir(parents=True)
+    original = dts.encode_common_ini("[Common]\nLogin=1\n[Events]\nEnable=1\n", "utf-16-le")
+    config.write_bytes(original)
+    monkeypatch.setattr(dts, "running_terminal_prefixes", lambda: {prefix.resolve()})
+
+    assert dts.main(["--apply", "--prefix", str(prefix)]) == 2
+    assert config.read_bytes() == original
+    assert dts.main(["--apply", "--allow-running", "--prefix", str(prefix)]) == 0
+    text, _ = dts.decode_common_ini(config.read_bytes())
+    assert "Enable=0" in text
 
 
 def test_cli_apply_and_check(tmp_path: Path) -> None:

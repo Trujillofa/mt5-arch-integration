@@ -97,6 +97,7 @@ def validate_common_ini(text: str) -> None:
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     events = 0
     in_events = False
+    seen_enable = False
     for line in normalized.split("\n"):
         if HEADER_LIKE_RE.match(line) and not SECTION_RE.match(line):
             raise ValueError(f"ambiguous section header: {line!r}")
@@ -107,8 +108,19 @@ def validate_common_ini(text: str) -> None:
             else:
                 in_events = False
             continue
-        if in_events and line.strip() and "=" not in line:
+        if not in_events:
+            continue
+        if not line.strip():
+            continue
+        key, sep, value = line.partition("=")
+        if not sep:
             raise ValueError(f"malformed [Events] line: {line!r}")
+        if key.strip().lower() == "enable":
+            if seen_enable:
+                raise ValueError("duplicate [Events] Enable key")
+            seen_enable = True
+            if value.strip().lower() not in {"0", "1", "true", "false", "yes", "no"}:
+                raise ValueError(f"unrecognized [Events] Enable value: {value!r}")
     if events > 1:
         raise ValueError("multiple [Events] sections")
 
@@ -192,6 +204,33 @@ def default_prefixes() -> list[Path]:
     return sorted(
         path for path in home.glob(".mt5*") if path.is_dir() and (path / "drive_c").is_dir()
     )
+
+
+def running_terminal_prefixes() -> set[Path]:
+    """WINEPREFIX values of currently running terminal64.exe processes."""
+    prefixes: set[Path] = set()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmdline = (
+                (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+            )
+        except OSError:
+            continue
+        if "terminal64.exe" not in cmdline or "bash" in cmdline:
+            continue
+        try:
+            environ = (entry / "environ").read_bytes().decode("utf-8", "replace")
+        except OSError:
+            continue
+        for part in environ.split("\0"):
+            if part.startswith("WINEPREFIX="):
+                value = part.split("=", 1)[1].strip()
+                if value:
+                    prefixes.add(Path(value).expanduser().resolve())
+                break
+    return prefixes
 
 
 def backup_filename(prefix: Path, path: Path, stamp: int) -> str:
@@ -323,6 +362,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="optional directory for pre-change backups",
     )
+    parser.add_argument(
+        "--allow-running",
+        action="store_true",
+        help="allow --apply while terminal64.exe is running for a prefix",
+    )
     args = parser.parse_args(argv)
     if args.check and args.apply:
         parser.error("--check and --apply are mutually exclusive")
@@ -345,6 +389,7 @@ def main(argv: list[str] | None = None) -> int:
 
     noisy = 0
     changed = 0
+    running = running_terminal_prefixes() if args.apply else set()
     for prefix, path in files:
         try:
             text, _ = decode_common_ini(path.read_bytes())
@@ -353,6 +398,18 @@ def main(argv: list[str] | None = None) -> int:
             noisy_here = not has_events or not has_enable or master or flags > 0
             noisy += int(noisy_here)
             if args.apply:
+                if prefix.resolve() in running and not args.allow_running:
+                    would_change = apply_file(path, prefix, dry_run=True, backup_dir=None)
+                    if would_change:
+                        errors += 1
+                        print(
+                            f"ERROR: terminal64 is running for {prefix}; "
+                            "stop it or pass --allow-running",
+                            file=sys.stderr,
+                        )
+                    else:
+                        print(f"already-silent: {path}")
+                    continue
                 did = apply_file(path, prefix, dry_run=False, backup_dir=args.backup_dir)
                 changed += int(did)
                 print(f"{'updated' if did else 'already-silent'}: {path}")
