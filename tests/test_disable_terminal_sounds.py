@@ -258,13 +258,46 @@ def test_cli_refuses_apply_while_terminal_is_running(
     config.parent.mkdir(parents=True)
     original = dts.encode_common_ini("[Common]\nLogin=1\n[Events]\nEnable=1\n", "utf-16-le")
     config.write_bytes(original)
-    monkeypatch.setattr(dts, "running_terminal_prefixes", lambda: {prefix.resolve()})
+    monkeypatch.setattr(dts, "running_terminal_prefixes", lambda: ({prefix.resolve()}, False))
 
     assert dts.main(["--apply", "--prefix", str(prefix)]) == 2
     assert config.read_bytes() == original
     assert dts.main(["--apply", "--allow-running", "--prefix", str(prefix)]) == 0
     text, _ = dts.decode_common_ini(config.read_bytes())
     assert "Enable=0" in text
+
+
+def test_cli_refuses_apply_when_terminal_prefix_is_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prefix = tmp_path / ".mt5-unknown"
+    config = prefix / "drive_c/Program Files/Unknown Terminal/Config/common.ini"
+    config.parent.mkdir(parents=True)
+    original = dts.encode_common_ini("[Common]\nLogin=1\n[Events]\nEnable=1\n", "utf-16-le")
+    config.write_bytes(original)
+    monkeypatch.setattr(dts, "running_terminal_prefixes", lambda: (set(), True))
+
+    assert dts.main(["--apply", "--prefix", str(prefix)]) == 2
+    assert config.read_bytes() == original
+
+
+def test_apply_file_detects_interleaved_save_between_check_and_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "common.ini"
+    config.write_bytes(
+        dts.encode_common_ini("[Common]\nLogin=1\n[Events]\nEnable=1\n", "utf-16-le")
+    )
+    interleaved = dts.encode_common_ini("[Common]\nLogin=2\n[Events]\nEnable=1\n", "utf-16-le")
+
+    def save_during_write(path: str, uid: int, gid: int) -> None:
+        config.write_bytes(interleaved)
+
+    monkeypatch.setattr(dts.os, "chown", save_during_write)
+    with pytest.raises(ValueError, match="config changed while updating"):
+        dts.apply_file(config, tmp_path, dry_run=False, backup_dir=None)
+    assert config.read_bytes() == interleaved
+    assert not list(tmp_path.glob(".common.ini.*.tmp"))
 
 
 def test_cli_apply_and_check(tmp_path: Path) -> None:

@@ -211,9 +211,10 @@ def default_prefixes() -> list[Path]:
     )
 
 
-def running_terminal_prefixes() -> set[Path]:
-    """WINEPREFIX values of currently running terminal64.exe processes."""
+def running_terminal_prefixes() -> tuple[set[Path], bool]:
+    """WINEPREFIX values of running terminal64.exe processes, plus unknown flag."""
     prefixes: set[Path] = set()
+    unknown = False
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
             continue
@@ -228,14 +229,19 @@ def running_terminal_prefixes() -> set[Path]:
         try:
             environ = (entry / "environ").read_bytes().decode("utf-8", "replace")
         except OSError:
+            unknown = True
             continue
+        found = False
         for part in environ.split("\0"):
             if part.startswith("WINEPREFIX="):
                 value = part.split("=", 1)[1].strip()
                 if value:
                     prefixes.add(Path(value).expanduser().resolve())
+                found = True
                 break
-    return prefixes
+        if not found:
+            unknown = True
+    return prefixes, unknown
 
 
 def backup_filename(prefix: Path, path: Path, stamp: int) -> str:
@@ -392,9 +398,12 @@ def main(argv: list[str] | None = None) -> int:
         print("no common.ini files found", file=sys.stderr)
         return 2
 
+    running: set[Path] = set()
+    unknown_running = False
+    if args.apply:
+        running, unknown_running = running_terminal_prefixes()
     noisy = 0
     changed = 0
-    running = running_terminal_prefixes() if args.apply else set()
     for prefix, path in files:
         try:
             text, _ = decode_common_ini(path.read_bytes())
@@ -403,13 +412,17 @@ def main(argv: list[str] | None = None) -> int:
             noisy_here = not has_events or not has_enable or master or flags > 0
             noisy += int(noisy_here)
             if args.apply:
-                if prefix.resolve() in running and not args.allow_running:
+                if (prefix.resolve() in running or unknown_running) and not args.allow_running:
                     would_change = apply_file(path, prefix, dry_run=True, backup_dir=None)
                     if would_change:
                         errors += 1
+                        reason = (
+                            f"terminal64 is running for {prefix}"
+                            if prefix.resolve() in running
+                            else "a terminal64 process has an unreadable WINEPREFIX"
+                        )
                         print(
-                            f"ERROR: terminal64 is running for {prefix}; "
-                            "stop it or pass --allow-running",
+                            f"ERROR: {reason}; stop it or pass --allow-running",
                             file=sys.stderr,
                         )
                     else:
