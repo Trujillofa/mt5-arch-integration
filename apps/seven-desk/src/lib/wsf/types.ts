@@ -1,4 +1,4 @@
-import type { BridgePendingOrder } from "@/lib/bridge-orders";
+import type { BridgePendingOrder, BridgeOrderResult } from "@/lib/bridge-orders";
 
 export interface WsfPlatformProbe {
   platform: "mt5" | "ctrader" | "match-trader";
@@ -96,6 +96,7 @@ export interface WsfLiveReport {
   currency: string | null;
   snapshotComplete: boolean;
   snapshotIssues: string[];
+  orderResult: BridgeOrderResult | null;
 }
 
 export type WsfLiveOrderAction = "scratch" | "open" | "close" | "cancel" | "modify";

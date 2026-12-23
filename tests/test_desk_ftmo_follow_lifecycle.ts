@@ -1241,4 +1241,59 @@ for (const invalid of [Number.NaN, 0, -1, Number.NEGATIVE_INFINITY, 1_700_000_00
   probe = null;
 }
 
+// R21: a timed-out request with a request id requires its matching result-file ACK.
+{
+  const ackAt = new Date(NOW + 1).toISOString();
+  const withAck = (requestId: string, fetchedAt = ackAt) =>
+    destinationReport([], [], {
+      fetchedAt: ackAt,
+      orderResult: {
+        requestId,
+        ok: true,
+        stage: "close",
+        reason: "flat",
+        ticket: 742,
+        position: 742,
+        sl: null,
+        tp: null,
+        fetchedAt,
+      },
+    });
+  const obligation = {
+    kind: "close",
+    broker: "wsf",
+    ticket: 742,
+    dispatchedAt: NOW,
+    requestId: "req-1",
+  } as never;
+  assert.deepEqual(
+    await reconcileFollowObligation(obligation, async () => withAck("req-1"), { nowMs: NOW }),
+    { status: "confirmed", confirmedSl: null, confirmedTp: null },
+    "R21 matching result ACK confirms"
+  );
+  assert.deepEqual(
+    await reconcileFollowObligation(obligation, async () => withAck("other-request"), {
+      nowMs: NOW,
+    }),
+    { status: "unavailable" },
+    "R21 mismatched ACK cannot confirm"
+  );
+  assert.deepEqual(
+    await reconcileFollowObligation(
+      obligation,
+      async () => withAck("req-1", new Date(NOW - 1).toISOString()),
+      { nowMs: NOW }
+    ),
+    { status: "unavailable" },
+    "R21 pre-dispatch ACK cannot confirm"
+  );
+  assert.deepEqual(
+    await reconcileFollowObligation(obligation, async () => destinationReport([], []), {
+      nowMs: NOW,
+    }),
+    { status: "unavailable" },
+    "R21 missing ACK cannot confirm"
+  );
+}
+
 console.log("test_desk_ftmo_follow_lifecycle ok");

@@ -918,6 +918,7 @@ function probeWsfFilePoll(): WsfLiveReport {
     currency: live ? fileSnap.book?.currency ?? null : null,
     snapshotComplete: fileSnap.snapshotComplete,
     snapshotIssues: fileSnap.snapshotIssues,
+    orderResult: fileSnap.orderResult,
   };
 }
 
@@ -1121,6 +1122,7 @@ export async function probeWsfLive(opts?: { poll?: boolean }): Promise<WsfLiveRe
     currency: liveBalance?.currency ?? null,
     snapshotComplete: provenanceComplete,
     snapshotIssues,
+    orderResult: fileSnap.orderResult,
   };
 }
 

@@ -1,5 +1,9 @@
 import { parseOpenPositions, parsePendingOrders } from "@/lib/bridge-orders";
-import type { BridgeOpenPosition, BridgePendingOrder } from "@/lib/bridge-orders";
+import type {
+  BridgeOpenPosition,
+  BridgeOrderResult,
+  BridgePendingOrder,
+} from "@/lib/bridge-orders";
 import { COPY_FANOUT_SKIP, liveCopySlTpError, liveUs30SlError } from "@/lib/copy-fanout";
 import { liveCloseAlreadyFlat, type FollowSession } from "@/lib/copy-engine";
 import {
@@ -29,6 +33,8 @@ import { WSF_EXPECTED_LOGIN, WSF_SERVER_NEEDLE } from "@/lib/wsf/constants";
 export interface DestinationBrokerSnapshot {
   positions: BridgeOpenPosition[];
   pendings: BridgePendingOrder[];
+  orderResult: BridgeOrderResult | null;
+  fetchedAt: string;
 }
 
 export type DestinationSnapshotValidation =
@@ -76,6 +82,10 @@ function finiteOrNull(value: unknown): boolean {
   return value == null || (typeof value === "number" && Number.isFinite(value));
 }
 
+function numberOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
 /** Millisecond epoch timestamps only; rejects NaN, zero, negatives, and seconds. */
 function validEpochMs(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 1_000_000_000_000;
@@ -103,6 +113,25 @@ function validDestinationTicketSet(rows: unknown[]): boolean {
     tickets.add(row.ticket);
   }
   return true;
+}
+
+function parseReportOrderResult(report: Record<string, unknown>): BridgeOrderResult | null {
+  const raw = report.orderResult;
+  if (!isRecord(raw)) return null;
+  const requestId = typeof raw.requestId === "string" ? raw.requestId : "";
+  const fetchedAt = typeof raw.fetchedAt === "string" ? raw.fetchedAt : "";
+  if (!requestId || !fetchedAt) return null;
+  return {
+    requestId,
+    ok: raw.ok === true,
+    stage: typeof raw.stage === "string" ? raw.stage : "",
+    reason: typeof raw.reason === "string" ? raw.reason : "",
+    ticket: numberOrNull(raw.ticket),
+    position: numberOrNull(raw.position),
+    sl: numberOrNull(raw.sl),
+    tp: numberOrNull(raw.tp),
+    fetchedAt,
+  };
 }
 
 /**
@@ -178,7 +207,15 @@ export function validateDestinationBrokerSnapshot(
   if (pendings.length !== report.pendingOrders.length) {
     return { ok: false, reason: "invalid_pending_orders" };
   }
-  return { ok: true, snapshot: { positions, pendings } };
+  return {
+    ok: true,
+    snapshot: {
+      positions,
+      pendings,
+      orderResult: parseReportOrderResult(report),
+      fetchedAt: report.fetchedAt,
+    },
+  };
 }
 
 export interface FollowOrderRequest {
@@ -304,6 +341,21 @@ export async function reconcileFollowObligation(
   });
   if (!validated.ok) return { status: "unavailable" };
   const snapshot = validated.snapshot;
+  const nowMs = options.nowMs ?? Date.now();
+  const snapshotMs = Date.parse(snapshot.fetchedAt);
+  if (!validEpochMs(snapshotMs)) return { status: "unavailable" };
+  if (obligation.requestId) {
+    const ack = snapshot.orderResult;
+    if (!ack || ack.requestId !== obligation.requestId) return { status: "unavailable" };
+    const ackMs = Date.parse(ack.fetchedAt);
+    if (
+      !validEpochMs(ackMs) ||
+      ackMs <= obligation.dispatchedAt ||
+      ackMs - nowMs > DESTINATION_FUTURE_TOLERANCE_MS
+    ) {
+      return { status: "unavailable" };
+    }
+  }
   if (obligation.kind === "modify") {
     const live = snapshot.positions.find((row) => row.ticket === obligation.ticket);
     if (!live) return { status: "position_gone" };
@@ -453,6 +505,7 @@ async function modifyFollowGroup(
       updatedAt: now,
       generation: null as number | null,
       dispatchedAt: now,
+      requestId: null as string | null,
     };
     book.upsert({ ...base, status: "queued", reason: "awaiting destination confirmation" });
     const symbol =
@@ -474,7 +527,13 @@ async function modifyFollowGroup(
       const outcome = classifyFollowDispatch(payload);
       const status = outcome === "timeout" ? "timeout" : "rejected";
       const reason = payload.reason || `${row.liveBroker} modify failed`;
-      book.upsert({ ...base, status, reason, updatedAt: port.now?.() ?? Date.now() });
+      book.upsert({
+        ...base,
+        status,
+        reason,
+        updatedAt: port.now?.() ?? Date.now(),
+        requestId: payload.requestId || null,
+      });
       port.setActionError(
         `follow · FTMO ticket ${masterTicket} · ${row.liveBroker} modify ${status}: ${reason}`
       );
@@ -567,6 +626,7 @@ async function closeFollowGroup(
       updatedAt: now,
       generation: null as number | null,
       dispatchedAt: now,
+      requestId: null as string | null,
     };
     // Record before checking the session: if disarm interrupts the loop, the
     // remaining destination stays recoverable for the next armed poll.
@@ -592,7 +652,13 @@ async function closeFollowGroup(
       const outcome = classifyFollowDispatch(payload);
       const status = outcome === "timeout" ? "timeout" : "rejected";
       const reason = payload.reason || `${row.liveBroker} live ${kind} failed`;
-      book.upsert({ ...base, status, reason, updatedAt: port.now?.() ?? Date.now() });
+      book.upsert({
+        ...base,
+        status,
+        reason,
+        updatedAt: port.now?.() ?? Date.now(),
+        requestId: payload.requestId || null,
+      });
       port.markLiveCloseFailed(row.id, `${reason} — desk row kept`);
       failures.push(`${row.liveBroker}: ${reason}`);
     }
@@ -776,6 +842,7 @@ export async function executeFtmoFollowPlan(
           updatedAt: now,
           generation: null,
           dispatchedAt: dispatchStartedAt,
+          requestId: cancelled.requestId || null,
         });
         continue;
       }

@@ -7,7 +7,8 @@ import {
 } from "@/lib/bridge-freshness";
 import { WSF_EXPECTED_LOGIN } from "@/lib/wsf/constants";
 import { parseOpenPositions, parsePendingOrders, type BridgePendingOrder } from "@/lib/bridge-orders";
-import { readBridgeSnapshotFromDirs } from "@/lib/bridge-orders-read";
+import { readBridgeOrderResult, readBridgeSnapshotFromDirs } from "@/lib/bridge-orders-read";
+import type { BridgeOrderResult } from "@/lib/bridge-orders";
 import type { WsfDealRow, WsfFetchedAccount, WsfPositionRow } from "@/lib/wsf/types";
 import type { WsfOperatorEnv } from "@/lib/wsf/env";
 
@@ -21,6 +22,7 @@ export interface Mt5FileSnapshot {
   fetchedAt: string | null;
   snapshotComplete: boolean;
   snapshotIssues: string[];
+  orderResult: BridgeOrderResult | null;
 }
 
 const BRAND_DIRS = ["WSFmarkets MT5 Terminal"];
@@ -159,6 +161,7 @@ function snapshotFreshness(env: WsfOperatorEnv): BridgeFreshness {
 export function readMt5FileBackend(env: WsfOperatorEnv): Mt5FileSnapshot {
   const freshness = snapshotFreshness(env);
   const bridgeSnapshot = readBridgeSnapshotFromDirs(bridgeDirs(env), freshness);
+  const orderResult = readBridgeOrderResult(bridgeDirs(env));
   if (env.mt5Backend && env.mt5Backend !== "file") {
     return {
       book: null,
@@ -170,6 +173,7 @@ export function readMt5FileBackend(env: WsfOperatorEnv): Mt5FileSnapshot {
       fetchedAt: null,
       snapshotComplete: false,
       snapshotIssues: ["not_file_backend"],
+      orderResult,
     };
   }
 
@@ -218,6 +222,7 @@ export function readMt5FileBackend(env: WsfOperatorEnv): Mt5FileSnapshot {
           fetchedAt: bridgeSnapshot.fetchedAt,
           snapshotComplete: bridgeSnapshot.complete,
           snapshotIssues: bridgeSnapshot.issues,
+          orderResult,
         };
       }
     } catch {
@@ -240,5 +245,6 @@ export function readMt5FileBackend(env: WsfOperatorEnv): Mt5FileSnapshot {
     fetchedAt: bridgeSnapshot.fetchedAt,
     snapshotComplete: bridgeSnapshot.complete,
     snapshotIssues: bridgeSnapshot.issues,
+    orderResult,
   };
 }

@@ -1,5 +1,5 @@
 /** Client-safe identity. Do not import `@/lib/fortraders/env` from the browser. */
-import type { BridgeOpenPosition, BridgePendingOrder } from "@/lib/bridge-orders";
+import type { BridgeOpenPosition, BridgeOrderResult, BridgePendingOrder } from "@/lib/bridge-orders";
 export const FORTRADERS_EXPECTED_LOGIN = "737150";
 export const FORTRADERS_EXPECTED_SERVER = "FTTrading-Server";
 export const FORTRADERS_SERVER_NEEDLE = "FTTrading";
@@ -41,4 +41,5 @@ export interface FortradersLiveReport {
   openPositions: BridgeOpenPosition[];
   snapshotComplete: boolean;
   snapshotIssues: string[];
+  orderResult: BridgeOrderResult | null;
 }

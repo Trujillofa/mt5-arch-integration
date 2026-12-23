@@ -16,7 +16,7 @@ import {
   freshnessRejectNote,
   inspectBridgeFreshness,
 } from "@/lib/bridge-freshness";
-import { readBridgeSnapshotFromDirs } from "@/lib/bridge-orders-read";
+import { readBridgeOrderResult, readBridgeSnapshotFromDirs } from "@/lib/bridge-orders-read";
 import type { NeomaaConnectionStatus, NeomaaLiveReport } from "@/lib/neomaa/types";
 
 interface Snapshot {
@@ -170,6 +170,7 @@ export function probeNeomaaLive(opts?: { poll?: boolean }): NeomaaLiveReport {
     winePrefix: env.winePrefix,
   });
   const snapshotRead = readBridgeSnapshotFromDirs(bridgeDirs, freshness);
+  const orderResult = readBridgeOrderResult(bridgeDirs);
   const fileBridgePresent = freshness.fileBridgePresent;
   const notes: string[] = [];
 
@@ -262,6 +263,7 @@ export function probeNeomaaLive(opts?: { poll?: boolean }): NeomaaLiveReport {
     openPositions: snapshotRead.positions,
     snapshotComplete: snapshotRead.complete,
     snapshotIssues: snapshotRead.issues,
+    orderResult,
     nextSecretNeeded: liveBalance
       ? null
       : connectionStatus === "disconnected"

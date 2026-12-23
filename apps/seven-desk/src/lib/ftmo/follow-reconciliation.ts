@@ -39,6 +39,8 @@ export interface FollowObligation {
   generation: number | null;
   /** Epoch ms when the destination request was submitted. */
   dispatchedAt: number | null;
+  /** Live-order request id when the API returned one. */
+  requestId: string | null;
 }
 
 export function followObligationKey(kind: FollowObligationKind, positionId: string): string {
@@ -166,6 +168,7 @@ export function reconstructFollowObligations(
         updatedAt: now,
         generation: null,
         dispatchedAt: null,
+        requestId: null,
       });
     }
   }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readBridgeSnapshotFromDirs } from "../apps/seven-desk/src/lib/bridge-orders-read.ts";
+import { readBridgeOrderResult, readBridgeSnapshotFromDirs } from "../apps/seven-desk/src/lib/bridge-orders-read.ts";
 import { validateDestinationBrokerSnapshot } from "../apps/seven-desk/src/lib/ftmo/follow-execute.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "seven-desk-bridge-"));
@@ -40,6 +40,28 @@ assert.equal(complete.issues.length, 0);
 assert.equal(complete.fetchedAt, new Date(oldest).toISOString());
 assert.equal(complete.positions[0]?.ticket, 42);
 assert.equal(complete.pendings.length, 0);
+
+writeFileSync(
+  join(dir, "desk_live_order_result.json"),
+  JSON.stringify({
+    request_id: "req-42",
+    ok: true,
+    stage: "modify",
+    reason: "seven-desk modify",
+    ticket: 42,
+    position: 42,
+    sl: 1.0,
+    tp: 3.0,
+  })
+);
+const ack = readBridgeOrderResult([dir]);
+assert.equal(ack?.requestId, "req-42");
+assert.equal(ack?.ok, true);
+assert.equal(ack?.ticket, 42);
+assert.equal(ack?.position, 42);
+assert.equal(ack?.sl, 1.0);
+assert.equal(ack?.tp, 3.0);
+assert.ok(ack?.fetchedAt);
 
 rmSync(ordersPath);
 const missing = readBridgeSnapshotFromDirs([dir]);

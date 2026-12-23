@@ -4,6 +4,7 @@ import {
   parseOpenPositions,
   parsePendingOrders,
   type BridgeOpenPosition,
+  type BridgeOrderResult,
   type BridgePendingOrder,
 } from "@/lib/bridge-orders";
 import { canReportConnected, type BridgeFreshness } from "@/lib/bridge-freshness";
@@ -23,6 +24,46 @@ export interface BridgeSnapshotRead {
   issues: string[];
   /** Oldest component file mtime, or null when the pair is incomplete. */
   fetchedAt: string | null;
+}
+
+const ORDER_RESULT_FILES = ["desk_live_order_result.json", "wsf_desk_order_result.json"];
+
+function asNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/** Newest live-order result file from the bridge dirs, for request acknowledgement. */
+export function readBridgeOrderResult(dirs: string[]): BridgeOrderResult | null {
+  let best: { result: BridgeOrderResult; mtime: number } | null = null;
+  for (const dir of dirs) {
+    for (const name of ORDER_RESULT_FILES) {
+      const path = join(dir, name);
+      const mtime = fileMtimeMs(path);
+      if (mtime == null || (best && mtime <= best.mtime)) continue;
+      try {
+        const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+        const requestId = typeof raw.request_id === "string" ? raw.request_id : "";
+        if (!requestId) continue;
+        best = {
+          mtime,
+          result: {
+            requestId,
+            ok: raw.ok === true,
+            stage: typeof raw.stage === "string" ? raw.stage : "",
+            reason: typeof raw.reason === "string" ? raw.reason : "",
+            ticket: asNumber(raw.ticket ?? raw.order),
+            position: asNumber(raw.position ?? raw.ticket ?? raw.order),
+            sl: asNumber(raw.sl),
+            tp: asNumber(raw.tp),
+            fetchedAt: new Date(mtime).toISOString(),
+          },
+        };
+      } catch {
+        continue;
+      }
+    }
+  }
+  return best?.result ?? null;
 }
 
 function fileMtimeMs(path: string): number | null {
