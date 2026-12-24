@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readBridgeOrderResult, readBridgeSnapshotFromDirs } from "../apps/seven-desk/src/lib/bridge-orders-read.ts";
+import { wsfSnapshotProvenance } from "../apps/seven-desk/src/lib/wsf/provenance.ts";
 import { validateDestinationBrokerSnapshot } from "../apps/seven-desk/src/lib/ftmo/follow-execute.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "seven-desk-bridge-"));
@@ -237,6 +238,46 @@ assert.deepEqual(
     { nowMs }
   ),
   { ok: false, reason: "snapshot_incomplete" }
+);
+
+assert.deepEqual(
+  wsfSnapshotProvenance({
+    fileComplete: true,
+    fileLogin: "149736",
+    fileAccountId: "149736",
+    filePositionCount: 1,
+    archCliPositionCount: 0,
+    connectPositionCount: 0,
+    liveBalanceLogin: "149736",
+    liveBalanceAccountId: "149736",
+  }),
+  { complete: true, issues: [] }
+);
+assert.deepEqual(
+  wsfSnapshotProvenance({
+    fileComplete: true,
+    fileLogin: "149736",
+    fileAccountId: "149736",
+    filePositionCount: 1,
+    archCliPositionCount: 1,
+    connectPositionCount: 0,
+    liveBalanceLogin: "149736",
+    liveBalanceAccountId: "149736",
+  }),
+  { complete: false, issues: ["mixed_snapshot_sources"] }
+);
+assert.deepEqual(
+  wsfSnapshotProvenance({
+    fileComplete: true,
+    fileLogin: "149736",
+    fileAccountId: "149736",
+    filePositionCount: 0,
+    archCliPositionCount: 0,
+    connectPositionCount: 0,
+    liveBalanceLogin: "999",
+    liveBalanceAccountId: "999",
+  }),
+  { complete: false, issues: ["mixed_snapshot_identity"] }
 );
 
 rmSync(dir, { recursive: true, force: true });

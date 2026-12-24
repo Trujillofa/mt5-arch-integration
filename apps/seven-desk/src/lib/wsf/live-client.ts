@@ -23,6 +23,7 @@ import { canReportConnected, freshnessRejectNote } from "@/lib/bridge-freshness"
 import { operatorEnvPresent, readOperatorEnv, winePrefixExists } from "@/lib/wsf/env";
 import { probeMt5ArchCli } from "@/lib/wsf/mt5-arch-cli";
 import { readMt5FileBackend } from "@/lib/wsf/mt5-file-backend";
+import { wsfSnapshotProvenance } from "@/lib/wsf/provenance";
 import type {
   WsfConnectionStatus,
   WsfDealRow,
@@ -1021,7 +1022,6 @@ export async function probeWsfLive(opts?: { poll?: boolean }): Promise<WsfLiveRe
     meta.books
   );
   const openPositions = [...fileSnap.positions, ...archCli.positions, ...connect.positions];
-  const mixedPositionSources = archCli.positions.length + connect.positions.length > 0;
   const recentDeals = [...fileSnap.deals, ...archCli.deals, ...connect.deals];
   const fetchNotes = [
     useOperator
@@ -1050,19 +1050,18 @@ export async function probeWsfLive(opts?: { poll?: boolean }): Promise<WsfLiveRe
   const liveBalance =
     books.find((book) => book.source === "mt5-env" && book.balance != null) ||
     books.find((book) => book.kind === "personal-env" && book.balance != null);
-  const identityFromFile = Boolean(
-    liveBalance &&
-      fileSnap.book &&
-      liveBalance.login === fileSnap.book.login &&
-      liveBalance.accountId === fileSnap.book.accountId
-  );
-  const provenanceComplete =
-    fileSnap.snapshotComplete && !mixedPositionSources && identityFromFile;
-  const snapshotIssues = [
-    ...fileSnap.snapshotIssues,
-    ...(mixedPositionSources ? ["mixed_snapshot_sources"] : []),
-    ...(identityFromFile ? [] : ["mixed_snapshot_identity"]),
-  ];
+  const provenance = wsfSnapshotProvenance({
+    fileComplete: fileSnap.snapshotComplete,
+    fileLogin: fileSnap.book?.login ?? null,
+    fileAccountId: fileSnap.book?.accountId ?? null,
+    filePositionCount: fileSnap.positions.length,
+    archCliPositionCount: archCli.positions.length,
+    connectPositionCount: connect.positions.length,
+    liveBalanceLogin: liveBalance?.login ?? null,
+    liveBalanceAccountId: liveBalance?.accountId ?? null,
+  });
+  const provenanceComplete = provenance.complete;
+  const snapshotIssues = [...fileSnap.snapshotIssues, ...provenance.issues];
   const snapshotLogin = liveBalance?.login || fileSnap.book?.login || archCli.book?.login || mt5Login;
   const snapshotServer =
     liveBalance?.broker || fileSnap.book?.broker || archCli.book?.broker || mt5Server;

@@ -508,6 +508,8 @@ interface FollowHarnessOptions {
   probeBroker?: (broker: LiveBroker) => Promise<unknown>;
   armed?: boolean;
   generation?: number;
+  catchup?: string[];
+  now?: () => number;
 }
 
 function makeFollowHarness(options: FollowHarnessOptions) {
@@ -515,6 +517,7 @@ function makeFollowHarness(options: FollowHarnessOptions) {
   let session = options.initialSession ?? reconstructFollowSession(desk.positions);
   let armed = options.armed ?? true;
   let generation = options.generation ?? 1;
+  const now = options.now ?? (() => NOW);
   const calls: Array<{ broker: LiveBroker; action: string; input: FollowOrderRequest }> = [];
   const probeCalls: LiveBroker[] = [];
   const actionErrors: Array<string | null> = [];
@@ -531,7 +534,7 @@ function makeFollowHarness(options: FollowHarnessOptions) {
           return options.probeBroker!(broker);
         }
       : undefined,
-    now: () => NOW,
+    now: () => now(),
     placeFollowMaster: () => {},
     applyFollowTicketFill: () => {},
     applyFollowLevels: (groupId, sl, tp) => {
@@ -555,7 +558,7 @@ function makeFollowHarness(options: FollowHarnessOptions) {
     },
     resolveGroup: () => {},
     markFollowSlaveCatchup: () => {},
-    takeFollowSlaveCatchup: () => [],
+    takeFollowSlaveCatchup: () => options.catchup ?? [],
     fanOutLiveSlaves: async () => {},
     setActionError: (message) => {
       actionErrors.push(message);
@@ -579,7 +582,7 @@ function makeFollowHarness(options: FollowHarnessOptions) {
         session = plan.diff.next;
       },
       executeActions: (plan, isStillArmed) => executeFtmoFollowPlan(plan, isStillArmed, port),
-      nowMs: () => NOW,
+      nowMs: () => now(),
     });
   }
   return {
@@ -1425,6 +1428,32 @@ for (const invalid of [Number.NaN, 0, -1, Number.NEGATIVE_INFINITY, 1_700_000_00
   assert.equal(h.calls[1]?.action, "close", "R22 conversion uses close action");
   assert.ok(!h.desk.positions.some((r) => r.id === "leg_pending"), "R22 filled row closed");
   assert.equal(h.session.obligations.all().length, 0, "R22 obligations resolved");
+}
+
+// R23: catch-up cancel records its dispatch time before the POST.
+{
+  let clock = NOW;
+  const h = makeFollowHarness({
+    initialDesk: deskWithLegs([
+      slaveLeg("leg_pending", "wsf", ACCOUNT_IDS.wsf, "grp_follow_42", 743, 1.0, 3.0, {
+        pending: true,
+        orderType: "buy_limit",
+      }),
+    ]),
+    postOrder: async (_broker, action) => {
+      if (action === "cancel") {
+        clock = NOW + 5_000;
+        return failResult("timeout", "cancel deadline");
+      }
+      return okResult();
+    },
+    catchup: ["grp_follow_42"],
+    now: () => clock,
+  });
+  await h.run(reportWithLevels(1.0, 3.0));
+  const obligation = h.session.obligations.get("cancel:leg_pending");
+  assert.equal(obligation?.dispatchedAt, NOW, "R23 dispatch timestamp captured before POST");
+  assert.equal(obligation?.updatedAt, NOW + 5_000, "R23 result timestamp after POST");
 }
 
 console.log("test_desk_ftmo_follow_lifecycle ok");
