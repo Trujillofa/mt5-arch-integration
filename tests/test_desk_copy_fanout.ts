@@ -3,6 +3,7 @@ import { parsePendingOrders } from "../apps/seven-desk/src/lib/bridge-orders.ts"
 import {
   applyLiveFill,
   createFollowSession,
+  reconstructFollowSession,
   describeFlattenTargets,
   diffFollowTickets,
   flattenAllTargets,
@@ -124,6 +125,45 @@ const us30Ok = placeMasterTrade(desk, {
 });
 assert.ok(us30Ok.groupId);
 assert.equal(us30Ok.error, undefined);
+
+const goldOk = placeMasterTrade(desk, {
+  symbol: "XAUUSD",
+  side: "buy",
+  lots: 0.01,
+  sl: 2340,
+  tp: 2360,
+  orderType: "market",
+});
+assert.ok(goldOk.groupId);
+assert.equal(goldOk.error, undefined);
+const goldResolved = resolveQueuedCopies(goldOk.state, goldOk.groupId!);
+const goldPending = pendingLiveSlaveEvents(goldResolved, goldOk.groupId!);
+assert.ok(goldPending.some((row) => row.accountId === ACCOUNT_IDS.wsf && row.symbol === "XAUUSD"));
+assert.ok(goldPending.some((row) => row.accountId === ACCOUNT_IDS.fundednext && row.symbol === "XAUUSD"));
+assert.ok(goldPending.some((row) => row.accountId === ACCOUNT_IDS.neomaa && row.symbol === "GOLD"));
+assert.equal(goldPending.every((row) => row.status === "queued"), true);
+
+const nasNaked = placeMasterTrade(desk, {
+  symbol: "NAS100",
+  side: "buy",
+  lots: 0.01,
+  sl: null,
+  tp: null,
+  orderType: "market",
+});
+assert.match(nasNaked.error ?? "", /live NAS100 requires sl/);
+const nasOk = placeMasterTrade(desk, {
+  symbol: "NAS100",
+  side: "buy",
+  lots: 0.01,
+  sl: 19700,
+  tp: 19950,
+  orderType: "market",
+});
+assert.ok(nasOk.groupId);
+const nasResolved = resolveQueuedCopies(nasOk.state, nasOk.groupId!);
+const nasPending = pendingLiveSlaveEvents(nasResolved, nasOk.groupId!);
+assert.ok(nasPending.some((row) => row.accountId === ACCOUNT_IDS.fundingpips && row.symbol === "NAS100"));
 
 const lines = sizeConfirmLines(4, armed, true);
 assert.equal(lines.some((row) => row.id === "ftmo" && row.lots === 4), true);
@@ -627,3 +667,66 @@ assert.equal(armedCopyBrokers(followArmedAlpha).includes("alphacapital"), false)
 assert.equal(COPY_FANOUT_SKIP.has("alphacapital"), true);
 
 console.log("test_desk_copy_fanout ok");
+
+// Rearm lifecycle: reconstruct existing follow groups instead of treating them as desk origins.
+const rearmDeskRow = followDeskRow(7001, {
+  sl: 1.07,
+  tp: 1.09,
+  followOrigin: true,
+  groupId: "grp_follow_7001",
+});
+const rearmSession = reconstructFollowSession([rearmDeskRow]);
+assert.equal(rearmSession.followGroups.get(7001), "grp_follow_7001");
+const rearmModified = diffFollowTickets(
+  rearmSession,
+  parseOpenPositions({ positions: [followPos(7001, { stop_loss: 0, take_profit: 1.1 })] }),
+  [],
+  [rearmDeskRow]
+);
+assert.equal(
+  rearmModified.actions.filter((row) => row.kind === "open").length,
+  0,
+  "rearm must not duplicate open for existing follow group"
+);
+const rearmMod = rearmModified.actions.filter((row) => row.kind === "modify");
+assert.equal(rearmMod.length, 1, "SL/TP change after rearm is modify");
+assert.equal(rearmMod[0]?.groupId, "grp_follow_7001");
+assert.equal(rearmMod[0]?.sl, null);
+assert.equal(rearmMod[0]?.tp, 1.1);
+
+const rearmClosed = diffFollowTickets(rearmSession, [], [], [rearmDeskRow]);
+const rearmCloseAct = rearmClosed.actions.filter((row) => row.kind === "close");
+assert.equal(rearmCloseAct.length, 1, "master close after rearm is close");
+assert.equal(rearmCloseAct[0]?.ticket, 7001);
+assert.equal(rearmCloseAct[0]?.groupId, "grp_follow_7001");
+
+const legacyFollowRow = followDeskRow(7002, { groupId: "grp_follow_7002" });
+assert.equal(
+  reconstructFollowSession([legacyFollowRow]).followGroups.has(7002),
+  false,
+  "legacy row without positive followOrigin stays unmanaged"
+);
+const placeOriginRow = followDeskRow(7003, {
+  followOrigin: false,
+  groupId: "grp_place_7003",
+});
+assert.equal(
+  reconstructFollowSession([placeOriginRow]).followGroups.has(7003),
+  false,
+  "Place-origin FTMO row is not reconstructed as follow"
+);
+
+const rearmPendingRow = followDeskRow(8002, {
+  livePending: true,
+  orderType: "buy_limit" as const,
+  followOrigin: true,
+  groupId: "grp_pend_8002",
+});
+const rearmPending = reconstructFollowSession([rearmPendingRow]);
+assert.equal(rearmPending.pendingToGroup.get(8002), "grp_pend_8002");
+const rearmCancelled = diffFollowTickets(rearmPending, [], [], [rearmPendingRow]);
+assert.equal(
+  rearmCancelled.actions.filter((row) => row.kind === "cancel").length,
+  1,
+  "pending cancel after rearm"
+);

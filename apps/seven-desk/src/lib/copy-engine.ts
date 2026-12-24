@@ -11,21 +11,24 @@ import type {
   TradingAccount,
 } from "@/lib/types";
 import { ALPHACAPITAL_LIVE_PENDING } from "@/lib/alphacapital/types";
-import { FUNDEDNEXT_LIVE_PENDING, FUNDEDNEXT_LIVE_SYMBOLS } from "@/lib/fundednext/types";
-import { FORTRADERS_LIVE_PENDING, FORTRADERS_LIVE_SYMBOLS } from "@/lib/fortraders/types";
-import { FUNDINGPIPS_LIVE_PENDING, FUNDINGPIPS_LIVE_SYMBOLS } from "@/lib/fundingpips/types";
-import { NEOMAA_LIVE_PENDING, NEOMAA_LIVE_SYMBOLS } from "@/lib/neomaa/types";
+import { FUNDEDNEXT_LIVE_PENDING } from "@/lib/fundednext/types";
+import { FORTRADERS_LIVE_PENDING } from "@/lib/fortraders/types";
+import { FUNDINGPIPS_LIVE_PENDING } from "@/lib/fundingpips/types";
+import { NEOMAA_LIVE_PENDING } from "@/lib/neomaa/types";
 import { defaultLotsForFirm, defaultLotsForSymbolFirm, liveLotsForFirm } from "@/lib/firms";
 import { FTMO_LIVE_PENDING } from "@/lib/ftmo/types";
 import {
   isAlreadyFlatReason,
   isPendingOrderType,
   isUs30Family,
+  livePathSkipReason,
   liveUs30SlError,
   openSlTpSideError,
+  remapLiveCopySymbol,
+  symbolAllowedForFirm,
 } from "@/lib/live-order/guards";
 import type { LiveBroker, LiveOrderResult, LiveOrderType } from "@/lib/live-order/types";
-import { WSF_LIVE_PENDING, WSF_LIVE_SYMBOLS } from "@/lib/wsf/constants";
+import { WSF_LIVE_PENDING } from "@/lib/wsf/constants";
 import type { BridgeOpenPosition, BridgePendingOrder } from "@/lib/bridge-orders";
 import {
   armedCopyBrokers,
@@ -35,6 +38,10 @@ import {
   liveUs30SlError as followUs30SlError,
 } from "@/lib/copy-fanout";
 import { DESK_MAGIC } from "@/lib/desk-magic";
+import {
+  FollowObligationBook,
+  reconstructFollowObligations,
+} from "@/lib/ftmo/follow-reconciliation";
 
 export const BLOTTER_LIMIT = 200;
 
@@ -399,8 +406,8 @@ function resolveOneSlave(
   const levels = applySlTp(settings.reverse, settings.copySlTp, master.sl, master.tp);
 
   if (state.wsfLiveCopy && account.firmId === "wsf") {
-    const liveSymbol = mapped.symbol === "EURUSD" ? "EURUSDc" : mapped.symbol;
-    if (!WSF_LIVE_SYMBOLS.includes(liveSymbol as (typeof WSF_LIVE_SYMBOLS)[number])) {
+    const liveSymbol = remapLiveCopySymbol("wsf", mapped.symbol);
+    if (!symbolAllowedForFirm("wsf", liveSymbol)) {
       return {
         event: {
           ...patchedBase,
@@ -411,7 +418,7 @@ function resolveOneSlave(
           sl: levels.sl,
           tp: levels.tp,
           status: "skipped",
-          reason: "symbol not on WSF live path (EURUSDc only)",
+          reason: livePathSkipReason("wsf"),
         },
       };
     }
@@ -431,8 +438,8 @@ function resolveOneSlave(
   }
 
   if (state.fundednextLiveCopy && account.firmId === "fundednext") {
-    const liveSymbol = mapped.symbol === "EURUSDc" ? "EURUSD" : mapped.symbol;
-    if (!FUNDEDNEXT_LIVE_SYMBOLS.includes(liveSymbol as (typeof FUNDEDNEXT_LIVE_SYMBOLS)[number])) {
+    const liveSymbol = remapLiveCopySymbol("fundednext", mapped.symbol);
+    if (!symbolAllowedForFirm("fundednext", liveSymbol)) {
       return {
         event: {
           ...patchedBase,
@@ -442,7 +449,7 @@ function resolveOneSlave(
           sl: levels.sl,
           tp: levels.tp,
           status: "skipped",
-          reason: "symbol not on FundedNext live path (EURUSD only)",
+          reason: livePathSkipReason("fundednext"),
         },
       };
     }
@@ -476,8 +483,8 @@ function resolveOneSlave(
   }
 
   if (state.fundingpipsLiveCopy && account.firmId === "fundingpips") {
-    const liveSymbol = mapped.symbol === "EURUSDc" ? "EURUSD" : mapped.symbol;
-    if (!FUNDINGPIPS_LIVE_SYMBOLS.includes(liveSymbol as (typeof FUNDINGPIPS_LIVE_SYMBOLS)[number])) {
+    const liveSymbol = remapLiveCopySymbol("fundingpips", mapped.symbol);
+    if (!symbolAllowedForFirm("fundingpips", liveSymbol)) {
       return {
         event: {
           ...patchedBase,
@@ -487,7 +494,7 @@ function resolveOneSlave(
           sl: levels.sl,
           tp: levels.tp,
           status: "skipped",
-          reason: "symbol not on FundingPips live path (EURUSD only)",
+          reason: livePathSkipReason("fundingpips"),
         },
       };
     }
@@ -506,8 +513,8 @@ function resolveOneSlave(
   }
 
   if (state.neomaaLiveCopy && account.firmId === "neomaa") {
-    const liveSymbol = mapped.symbol === "EURUSDc" ? "EURUSD" : mapped.symbol;
-    if (!NEOMAA_LIVE_SYMBOLS.includes(liveSymbol as (typeof NEOMAA_LIVE_SYMBOLS)[number])) {
+    const liveSymbol = remapLiveCopySymbol("neomaa", mapped.symbol);
+    if (!symbolAllowedForFirm("neomaa", liveSymbol)) {
       return {
         event: {
           ...patchedBase,
@@ -517,7 +524,7 @@ function resolveOneSlave(
           sl: levels.sl,
           tp: levels.tp,
           status: "skipped",
-          reason: "symbol not on Neomaa live path (EURUSD only)",
+          reason: livePathSkipReason("neomaa"),
         },
       };
     }
@@ -536,8 +543,8 @@ function resolveOneSlave(
   }
 
   if (state.fortradersLiveCopy && account.firmId === "fortraders") {
-    const liveSymbol = mapped.symbol === "EURUSDc" ? "EURUSD" : mapped.symbol;
-    if (!FORTRADERS_LIVE_SYMBOLS.includes(liveSymbol as (typeof FORTRADERS_LIVE_SYMBOLS)[number])) {
+    const liveSymbol = remapLiveCopySymbol("fortraders", mapped.symbol);
+    if (!symbolAllowedForFirm("fortraders", liveSymbol)) {
       return {
         event: {
           ...patchedBase,
@@ -547,7 +554,7 @@ function resolveOneSlave(
           sl: levels.sl,
           tp: levels.tp,
           status: "skipped",
-          reason: "symbol not on Fortraders live path (EURUSD only)",
+          reason: livePathSkipReason("fortraders"),
         },
       };
     }
@@ -1024,6 +1031,7 @@ export function placeLiveMasterFill(
     liveOrder: result.order,
     livePending: pending,
     leftover: false,
+    followOrigin: false,
     orderType,
     groupId,
   };
@@ -1301,6 +1309,8 @@ export interface FollowSession {
   baselineTickets: Set<number>;
   followGroups: Map<number, string>;
   pendingToGroup: Map<number, string>;
+  /** Per-destination reconciliation obligations shared across polls. */
+  obligations: FollowObligationBook;
 }
 
 export type FollowDiffAction =
@@ -1362,12 +1372,14 @@ export function snapshotFollowBaseline(
 export function createFollowSession(
   baselineTickets: Iterable<number> = [],
   followGroups?: Iterable<readonly [number, string]>,
-  pendingToGroup?: Iterable<readonly [number, string]>
+  pendingToGroup?: Iterable<readonly [number, string]>,
+  obligations: FollowObligationBook = new FollowObligationBook()
 ): FollowSession {
   return {
     baselineTickets: new Set(baselineTickets),
     followGroups: new Map(followGroups),
     pendingToGroup: new Map(pendingToGroup),
+    obligations,
   };
 }
 
@@ -1376,7 +1388,29 @@ function cloneFollowSession(session: FollowSession): FollowSession {
     baselineTickets: new Set(session.baselineTickets),
     followGroups: new Map(session.followGroups),
     pendingToGroup: new Map(session.pendingToGroup),
+    obligations: session.obligations,
   };
+}
+
+/** Rebuild follow identities from persisted desk rows after disarm/rearm. */
+export function reconstructFollowSession(
+  deskPositions: Position[],
+  obligations: FollowObligationBook = new FollowObligationBook()
+): FollowSession {
+  const followGroups = new Map<number, string>();
+  const pendingToGroup = new Map<number, string>();
+  for (const row of deskPositions) {
+    if (row.liveBroker !== "ftmo") continue;
+    if (row.leftover === true) continue;
+    if (row.followOrigin !== true) continue;
+    if (!row.groupId || row.liveOrder == null || row.liveOrder <= 0) continue;
+    followGroups.set(row.liveOrder, row.groupId);
+    if (row.livePending) {
+      pendingToGroup.set(row.liveOrder, row.groupId);
+    }
+  }
+  reconstructFollowObligations(deskPositions, followGroups, obligations);
+  return createFollowSession([], followGroups.entries(), pendingToGroup.entries(), obligations);
 }
 
 function followLevel(value: number | null | undefined): number | null {
@@ -1556,6 +1590,69 @@ export function diffFollowTickets(
     if (!next.followGroups.has(ticket)) continue;
     actions.push({ kind: "close", ticket, groupId });
     next.followGroups.delete(ticket);
+  }
+
+  // Reconcile destination legs that have not confirmed the master's current
+  // protection levels. A failed/rejected/timed-out modify keeps the slave row
+  // at its old levels, so the identical master snapshot still yields a modify.
+  const existingModifyGroups = new Set(
+    actions.filter((action) => action.kind === "modify").map((action) => action.groupId)
+  );
+  const checkedGroups = new Set<string>();
+  for (const [masterTicket, groupId] of next.followGroups) {
+    if (checkedGroups.has(groupId)) continue;
+    if (next.pendingToGroup.has(masterTicket)) continue;
+    checkedGroups.add(groupId);
+    if (existingModifyGroups.has(groupId)) continue;
+    const live = positions.find((row) => row.ticket === masterTicket);
+    const masterRow =
+      deskPositions.find(
+        (row) =>
+          row.liveBroker === "ftmo" &&
+          row.liveOrder === masterTicket &&
+          row.groupId === groupId
+      ) ?? deskPositions.find((row) => row.liveBroker === "ftmo" && row.groupId === groupId);
+    if (!live && !masterRow) continue;
+    const desiredSl = live ? followLevel(live.sl) : followLevel(masterRow?.sl);
+    const desiredTp = live ? followLevel(live.tp) : followLevel(masterRow?.tp);
+    const lagging = deskPositions.some(
+      (row) =>
+        row.groupId === groupId &&
+        row.liveBroker != null &&
+        row.liveBroker !== "ftmo" &&
+        !COPY_FANOUT_SKIP.has(row.liveBroker) &&
+        !row.livePending &&
+        (followLevelsChanged(row.sl, desiredSl) || followLevelsChanged(row.tp, desiredTp))
+    );
+    if (lagging) {
+      actions.push({
+        kind: "modify",
+        ticket: masterTicket,
+        groupId,
+        sl: desiredSl,
+        tp: desiredTp,
+      });
+    }
+  }
+
+  // Unresolved close/cancel obligations keep the managed relationship
+  // recoverable even after the master ticket left the follow map.
+  for (const obligation of next.obligations.all()) {
+    if (obligation.kind === "modify") continue;
+    const row = deskPositions.find((item) => item.id === obligation.positionId);
+    if (!row) {
+      next.obligations.resolve(obligation.key);
+      continue;
+    }
+    const already = actions.some(
+      (action) => action.kind === obligation.kind && action.groupId === obligation.groupId
+    );
+    if (already) continue;
+    actions.push({
+      kind: obligation.kind,
+      ticket: obligation.masterTicket ?? obligation.ticket ?? row.liveOrder ?? 0,
+      groupId: obligation.groupId,
+    });
   }
 
   return { actions, next };

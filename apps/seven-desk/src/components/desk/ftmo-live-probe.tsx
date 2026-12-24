@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { PendingOrdersBlock } from "@/components/desk/pending-orders-block";
 import { Button } from "@/components/ui/button";
 import { useDesk } from "@/lib/desk-context";
-import { LIVE_FOLLOW_POLL_MS, useLiveProbePoll } from "@/lib/use-live-probe-poll";
+import { useLiveProbePoll } from "@/lib/use-live-probe-poll";
 import {
   FTMO_EXPECTED_LOGIN,
   FTMO_EXPECTED_SERVER,
@@ -12,22 +12,21 @@ import {
   type FtmoLiveReport,
 } from "@/lib/ftmo/types";
 import { ACCOUNT_IDS } from "@/lib/seed";
+import { planFtmoProbeIngest } from "@/lib/ftmo/probe-ingest";
+import { getDeskSnapshot } from "@/lib/desk-store";
 
 let lastReport: FtmoLiveReport | null = null;
 
 export function FtmoLiveProbe() {
   const {
-    state,
     updateAccount,
     ingestBridgePendings,
     ingestBridgePositions,
     rememberFtmoBridge,
-    followFtmoTerminal,
   } = useDesk();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [report, setReport] = useState<FtmoLiveReport | null>(lastReport);
-  const followArmed = state.ftmoFollowTerminal;
 
   const run = useCallback(async (poll = false) => {
     setBusy(true);
@@ -43,13 +42,14 @@ export function FtmoLiveProbe() {
       lastReport = next;
       setReport(next);
       applyToDesk(next, updateAccount);
-      const positions = next.openPositions ?? [];
-      const pendings = next.pendingOrders ?? [];
-      rememberFtmoBridge(positions, pendings);
-      ingestBridgePendings(ACCOUNT_IDS.ftmo, "ftmo", pendings);
-      ingestBridgePositions(ACCOUNT_IDS.ftmo, "ftmo", positions);
-      if (followArmed && next.connectionStatus === "connected") {
-        await followFtmoTerminal(positions, pendings);
+      const ingest = planFtmoProbeIngest({
+        report: next,
+        followArmed: getDeskSnapshot().ftmoFollowTerminal,
+      });
+      if (ingest.ok) {
+        rememberFtmoBridge(ingest.positions, ingest.pendings);
+        ingestBridgePendings(ACCOUNT_IDS.ftmo, "ftmo", ingest.pendings);
+        ingestBridgePositions(ACCOUNT_IDS.ftmo, "ftmo", ingest.positions);
       }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Probe failed.");
@@ -61,11 +61,9 @@ export function FtmoLiveProbe() {
     ingestBridgePendings,
     ingestBridgePositions,
     rememberFtmoBridge,
-    followFtmoTerminal,
-    followArmed,
   ]);
 
-  useLiveProbePoll(() => run(true), busy, followArmed ? LIVE_FOLLOW_POLL_MS : undefined);
+  useLiveProbePoll(() => run(true), busy);
 
   useEffect(() => {
     const handle = window.setTimeout(() => {

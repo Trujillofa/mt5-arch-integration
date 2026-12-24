@@ -10,6 +10,7 @@ import {
   isAlreadyFlatReason,
   parseBridgeReadonly,
   parseBridgeVersion,
+  parseClientRequestId,
   resolveLimitPrice,
   versionAtLeast,
   deadlineExceeded,
@@ -18,6 +19,8 @@ import {
   inFlightOrphanReason,
   isTradeServerDisconnected,
   isUs30Family,
+  isGoldFamily,
+  isNas100Family,
   oneshotChartSymbol,
   ftmoLiveMasterSymbolAllowed,
   marketNeedsSltpVersion,
@@ -202,10 +205,19 @@ assert.equal(symbolAllowedForFirm("fundednext", "DJ30"), true);
 assert.equal(symbolAllowedForFirm("fundingpips", "US30"), true);
 assert.equal(symbolAllowedForFirm("fortraders", "US30"), true);
 assert.equal(symbolAllowedForFirm("alphacapital", "US30"), false);
-assert.equal(symbolAllowedForFirm("neomaa", "US30"), false);
+assert.equal(symbolAllowedForFirm("neomaa", "US30"), true);
+assert.equal(symbolAllowedForFirm("neomaa", "GOLD"), true);
+assert.equal(symbolAllowedForFirm("neomaa", "NAS100"), true);
+assert.equal(symbolAllowedForFirm("ftmo", "XAUUSD"), true);
+assert.equal(symbolAllowedForFirm("wsf", "NAS100"), true);
+assert.equal(symbolAllowedForFirm("alphacapital", "XAUUSD"), false);
 assert.equal(symbolAllowedForFirm("alphacapital", "BTCUSD"), true);
 assert.equal(symbolAllowedForFirm("ftmo", "EURUSD"), true);
 assert.equal(symbolAllowedForFirm("alphacapital", "EURUSD.pro"), true);
+assert.equal(isGoldFamily("XAUUSD"), true);
+assert.equal(isGoldFamily("GOLD"), true);
+assert.equal(isNas100Family("NAS100"), true);
+assert.equal(isNas100Family("USTEC"), true);
 assert.equal(oneshotChartSymbol("ftmo", "US30"), "EURUSD");
 assert.equal(oneshotChartSymbol("wsf", "US30.cash"), "EURUSDc");
 assert.equal(oneshotChartSymbol("alphacapital", "EURUSD"), "EURUSD.pro");
@@ -569,7 +581,9 @@ assert.deepEqual(MIN_DESK_MARKET_SLTP_VERSION, [1, 28]);
 assert.equal(ftmoLiveMasterSymbolAllowed("EURUSD"), true);
 assert.equal(ftmoLiveMasterSymbolAllowed("US30"), true);
 assert.equal(ftmoLiveMasterSymbolAllowed("DJ30.c"), true);
-assert.equal(ftmoLiveMasterSymbolAllowed("XAUUSD"), false);
+assert.equal(ftmoLiveMasterSymbolAllowed("XAUUSD"), true);
+assert.equal(ftmoLiveMasterSymbolAllowed("NAS100"), true);
+assert.equal(ftmoLiveMasterSymbolAllowed("GOLD"), true);
 
 const us30MarketBare = parseLiveOrderRequest({
   body: { ...base, action: "open", order_type: "market", symbol: "US30", volume: 4, volume_confirm: true },
@@ -836,5 +850,15 @@ assert.equal(
   }),
   null
 );
+
+assert.deepEqual(parseClientRequestId(undefined), { ok: true, id: null });
+assert.deepEqual(parseClientRequestId(""), { ok: true, id: null });
+assert.deepEqual(parseClientRequestId("desk-wsf-abc_1"), {
+  ok: true,
+  id: "desk-wsf-abc_1",
+});
+assert.equal(parseClientRequestId("bad id").ok, false);
+assert.equal(parseClientRequestId("a\nb").ok, false);
+assert.equal(parseClientRequestId("x".repeat(65)).ok, false);
 
 console.log("test_desk_live_order_guards.ts ok");

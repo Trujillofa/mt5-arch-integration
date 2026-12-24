@@ -16,7 +16,7 @@ import {
   freshnessRejectNote,
   inspectBridgeFreshness,
 } from "@/lib/bridge-freshness";
-import { readOpenPositionsFromDirs, readPendingOrdersFromDirs } from "@/lib/bridge-orders-read";
+import { readBridgeOrderResult, readBridgeSnapshotFromDirs } from "@/lib/bridge-orders-read";
 import type { NeomaaConnectionStatus, NeomaaLiveReport } from "@/lib/neomaa/types";
 
 interface Snapshot {
@@ -169,6 +169,8 @@ export function probeNeomaaLive(opts?: { poll?: boolean }): NeomaaLiveReport {
     bridgeDirs,
     winePrefix: env.winePrefix,
   });
+  const snapshotRead = readBridgeSnapshotFromDirs(bridgeDirs, freshness);
+  const orderResult = readBridgeOrderResult(bridgeDirs);
   const fileBridgePresent = freshness.fileBridgePresent;
   const notes: string[] = [];
 
@@ -239,7 +241,7 @@ export function probeNeomaaLive(opts?: { poll?: boolean }): NeomaaLiveReport {
 
   return {
     source: "operator-env",
-    fetchedAt: new Date().toISOString(),
+    fetchedAt: snapshotRead.fetchedAt ?? "",
     usedOperatorEnv: usedOperator,
     ordersPlaced: false,
     winePrefixPresent,
@@ -257,8 +259,11 @@ export function probeNeomaaLive(opts?: { poll?: boolean }): NeomaaLiveReport {
     hasPassword: env.hasMt5Password,
     bookHonesty,
     fetchNotes: notes,
-    pendingOrders: readPendingOrdersFromDirs(bridgeDirs, freshness),
-    openPositions: readOpenPositionsFromDirs(bridgeDirs, freshness),
+    pendingOrders: snapshotRead.pendings,
+    openPositions: snapshotRead.positions,
+    snapshotComplete: snapshotRead.complete,
+    snapshotIssues: snapshotRead.issues,
+    orderResult,
     nextSecretNeeded: liveBalance
       ? null
       : connectionStatus === "disconnected"

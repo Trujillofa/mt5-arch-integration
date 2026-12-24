@@ -1,11 +1,11 @@
 /** Client-safe identity. Do not import `@/lib/fundingpips/env` from the browser. */
-import type { BridgeOpenPosition, BridgePendingOrder } from "@/lib/bridge-orders";
+import type { BridgeOpenPosition, BridgeOrderResult, BridgePendingOrder } from "@/lib/bridge-orders";
 export const FUNDINGPIPS_EXPECTED_LOGIN = "11669306";
 export const FUNDINGPIPS_EXPECTED_SERVER = "FundingPips2-SIM";
 export const FUNDINGPIPS_SERVER_NEEDLE = "FundingPips";
 export const FUNDINGPIPS_LIVE_CONFIRM = "FUNDINGPIPS-11669306";
 export const FUNDINGPIPS_LIVE_PENDING = "fundingpips-live-pending";
-export const FUNDINGPIPS_LIVE_SYMBOLS = ["EURUSD"] as const;
+export const FUNDINGPIPS_LIVE_SYMBOLS = ["EURUSD", "US30", "NAS100", "XAUUSD"] as const;
 
 export type FundingPipsConnectionStatus =
   | "connected"
@@ -39,4 +39,7 @@ export interface FundingPipsLiveReport {
   nextSecretNeeded: string | null;
   pendingOrders: BridgePendingOrder[];
   openPositions: BridgeOpenPosition[];
+  snapshotComplete: boolean;
+  snapshotIssues: string[];
+  orderResult: BridgeOrderResult | null;
 }

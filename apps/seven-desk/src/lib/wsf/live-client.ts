@@ -23,6 +23,7 @@ import { canReportConnected, freshnessRejectNote } from "@/lib/bridge-freshness"
 import { operatorEnvPresent, readOperatorEnv, winePrefixExists } from "@/lib/wsf/env";
 import { probeMt5ArchCli } from "@/lib/wsf/mt5-arch-cli";
 import { readMt5FileBackend } from "@/lib/wsf/mt5-file-backend";
+import { wsfSnapshotProvenance } from "@/lib/wsf/provenance";
 import type {
   WsfConnectionStatus,
   WsfDealRow,
@@ -883,7 +884,7 @@ function probeWsfFilePoll(): WsfLiveReport {
   const server = fileSnap.book?.broker || operator.mt5Server;
   return {
     source: "file-poll",
-    fetchedAt: new Date().toISOString(),
+    fetchedAt: fileSnap.fetchedAt ?? "",
     homepageOk: false,
     usedOfficialDemoCard: false,
     usedOperatorEnv: useOperator,
@@ -916,6 +917,9 @@ function probeWsfFilePoll(): WsfLiveReport {
     balance: live ? fileSnap.book?.balance ?? null : null,
     equity: live ? fileSnap.book?.equity ?? null : null,
     currency: live ? fileSnap.book?.currency ?? null : null,
+    snapshotComplete: fileSnap.snapshotComplete,
+    snapshotIssues: fileSnap.snapshotIssues,
+    orderResult: fileSnap.orderResult,
   };
 }
 
@@ -1046,6 +1050,18 @@ export async function probeWsfLive(opts?: { poll?: boolean }): Promise<WsfLiveRe
   const liveBalance =
     books.find((book) => book.source === "mt5-env" && book.balance != null) ||
     books.find((book) => book.kind === "personal-env" && book.balance != null);
+  const provenance = wsfSnapshotProvenance({
+    fileComplete: fileSnap.snapshotComplete,
+    fileLogin: fileSnap.book?.login ?? null,
+    fileAccountId: fileSnap.book?.accountId ?? null,
+    filePositionCount: fileSnap.positions.length,
+    archCliPositionCount: archCli.positions.length,
+    connectPositionCount: connect.positions.length,
+    liveBalanceLogin: liveBalance?.login ?? null,
+    liveBalanceAccountId: liveBalance?.accountId ?? null,
+  });
+  const provenanceComplete = provenance.complete;
+  const snapshotIssues = [...fileSnap.snapshotIssues, ...provenance.issues];
   const snapshotLogin = liveBalance?.login || fileSnap.book?.login || archCli.book?.login || mt5Login;
   const snapshotServer =
     liveBalance?.broker || fileSnap.book?.broker || archCli.book?.broker || mt5Server;
@@ -1079,7 +1095,7 @@ export async function probeWsfLive(opts?: { poll?: boolean }): Promise<WsfLiveRe
 
   return {
     source: useOperator ? "operator-env" : WSF_HOME,
-    fetchedAt: new Date().toISOString(),
+    fetchedAt: provenanceComplete ? fileSnap.fetchedAt ?? "" : "",
     homepageOk,
     usedOfficialDemoCard,
     usedOperatorEnv: useOperator,
@@ -1112,6 +1128,9 @@ export async function probeWsfLive(opts?: { poll?: boolean }): Promise<WsfLiveRe
     balance: liveBalance?.balance ?? null,
     equity: liveBalance?.equity ?? null,
     currency: liveBalance?.currency ?? null,
+    snapshotComplete: provenanceComplete,
+    snapshotIssues,
+    orderResult: fileSnap.orderResult,
   };
 }
 

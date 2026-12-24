@@ -5,6 +5,7 @@ import { AccountStrip } from "@/components/desk/account-strip";
 import { BlotterTable } from "@/components/desk/blotter-table";
 import { CopyPanel } from "@/components/desk/copy-panel";
 import { FlattenBar } from "@/components/desk/flatten-bar";
+import { FtmoFollowRuntime } from "@/components/desk/ftmo-follow-runtime";
 import { ExposurePanel, PositionsPanel } from "@/components/desk/positions-panel";
 import { TradeTicket } from "@/components/desk/trade-ticket";
 import { Button } from "@/components/ui/button";
@@ -37,7 +38,7 @@ function subscribeReady(listener: () => void) {
 }
 
 export function Terminal() {
-  const { hydration, hydrateError, actionError, state, setMaster, resetDemo } =
+  const { hydration, hydrateError, actionError, state, followObligations, setMaster, resetDemo } =
     useDesk();
   const mounted = useSyncExternalStore(subscribeReady, () => clientReady, () => false);
   const master = state.accounts.find((account) => account.id === state.masterId);
@@ -48,6 +49,7 @@ export function Terminal() {
 
   return (
     <div className="flex min-h-dvh flex-col pb-[calc(7rem+env(safe-area-inset-bottom))]">
+      <FtmoFollowRuntime />
       <header className="border-b border-foreground/10 bg-card/70 pt-[env(safe-area-inset-top)] backdrop-blur">
         <div className="mx-auto flex w-full flex-col gap-3 px-[max(1rem,env(safe-area-inset-left))] py-3 pr-[max(1rem,env(safe-area-inset-right))] md:flex-row md:items-center md:justify-between">
           <div className="flex items-center gap-3">
@@ -123,6 +125,23 @@ export function Terminal() {
         {actionError ? (
           <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-200">
             {actionError}
+          </div>
+        ) : null}
+
+        {followObligations.length > 0 ? (
+          <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-100">
+            <p className="font-medium">
+              FTMO follow reconciliation pending ({followObligations.length})
+            </p>
+            <ul className="mt-1 space-y-0.5 font-mono text-xs">
+              {followObligations.map((row) => (
+                <li key={row.key}>
+                  {row.kind} · {row.symbol} · {row.broker}
+                  {row.ticket != null ? ` #${row.ticket}` : ""} · {row.status}
+                  {row.reason ? ` — ${row.reason}` : ""}
+                </li>
+              ))}
+            </ul>
           </div>
         ) : null}
 

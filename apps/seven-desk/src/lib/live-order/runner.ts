@@ -24,6 +24,7 @@ import {
   oneshotChartSymbol,
   parseBridgeReadonly,
   parseBridgeVersion,
+  parseClientRequestId,
   parseLiveOrderRequest,
   parseRequestFields,
   quotesPathMatchesSymbol,
@@ -1191,7 +1192,17 @@ export function handleLiveOrderPost(firmId: DeskLiveFirm, endpoint: string, forc
       );
     }
     const payload = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
-    const requestId = newRequestId(firmId);
+    const parsedRequestId = parseClientRequestId(payload.request_id);
+    if (!parsedRequestId.ok) {
+      return Response.json(
+        fail(firm, 400, "request_id", parsedRequestId.reason, {
+          endpoint,
+          winePrefix: winePrefixLabel(firm.prefix),
+        }).result,
+        { status: 400 }
+      );
+    }
+    const requestId = parsedRequestId.id || newRequestId(firmId);
     const deadlineMs = Date.now() + LIVE_ORDER_HTTP_BUDGET_MS;
     try {
       const { status, result } = await withDeadline(

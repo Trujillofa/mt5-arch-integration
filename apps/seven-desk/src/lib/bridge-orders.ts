@@ -12,6 +12,18 @@ export interface BridgePendingOrder {
   status: string;
 }
 
+export interface BridgeOrderResult {
+  requestId: string;
+  ok: boolean;
+  stage: string;
+  reason: string;
+  ticket: number | null;
+  position: number | null;
+  sl: number | null;
+  tp: number | null;
+  fetchedAt: string;
+}
+
 export interface BridgeOpenPosition {
   ticket: number;
   symbol: string;

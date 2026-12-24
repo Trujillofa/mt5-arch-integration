@@ -39,4 +39,7 @@ export interface FtmoLiveReport {
   nextSecretNeeded: string | null;
   pendingOrders: BridgePendingOrder[];
   openPositions: BridgeOpenPosition[];
+  /** Both positions.json and orders.json were readable from one bridge dir. */
+  snapshotComplete: boolean;
+  snapshotIssues: string[];
 }

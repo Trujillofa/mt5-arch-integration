@@ -139,9 +139,6 @@ export function TradeTicket() {
   }, [ticketFirmId, symbol, ticketDefault]);
 
   const hint = useMemo(() => {
-    if (symbol === "NAS100") {
-      return "NAS100 is unmapped on FundingPips — that child should skip.";
-    }
     if (state.ftmoLiveMaster) {
       return `FTMO live master is armed. The button you press (market / limit / stop) is what 541163357 sends at the lots in this form (this symbol ${ticketDefault}; FN ×0.1, FundingPips ×0.2). ${enabledSlaves} slaves copy the same type.`;
     }

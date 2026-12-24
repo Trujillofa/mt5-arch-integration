@@ -19,6 +19,7 @@ import {
   oneshotChartSymbol,
   parseBridgeReadonly,
   parseBridgeVersion,
+  parseClientRequestId,
   parseLiveOrderRequest,
   parseRequestFields,
   remainingMs,
@@ -44,6 +45,7 @@ const SCRIPT_NAME = "WsfDeskLiveOrder";
 export interface WsfLiveOrderInput {
   live: unknown;
   confirm: unknown;
+  request_id?: unknown;
   action?: unknown;
   order_type?: unknown;
   symbol?: unknown;
@@ -990,7 +992,14 @@ export function handleWsfLiveOrderPost(endpoint: string, forceAction?: WsfLiveOr
       );
     }
     const payload = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
-    const requestId = newRequestId();
+    const parsedRequestId = parseClientRequestId(payload.request_id);
+    if (!parsedRequestId.ok) {
+      return Response.json(
+        fail(400, "request_id", parsedRequestId.reason, { endpoint }).result,
+        { status: 400 }
+      );
+    }
+    const requestId = parsedRequestId.id || newRequestId();
     const deadlineMs = Date.now() + LIVE_ORDER_HTTP_BUDGET_MS;
     const { status, result } = await withDeadline(
       executeWsfLiveOrder(

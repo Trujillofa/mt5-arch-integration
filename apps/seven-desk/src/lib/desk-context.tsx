@@ -12,7 +12,6 @@ import {
 } from "react";
 import {
   applyQuoteMarks,
-  diffFollowTickets,
   flattenAllTargets,
   liveCloseAlreadyFlat,
   liveGroupPositions,
@@ -26,6 +25,8 @@ import {
   dropLiveDeskRow,
   flattenPosition,
   getDeskSnapshot,
+  getFollowGeneration,
+  getFollowObligations,
   getFollowSession,
   getPersistError,
   getServerDeskSnapshot,
@@ -60,7 +61,13 @@ import {
   patchDesk,
 } from "@/lib/desk-store";
 import type { BridgeOpenPosition, BridgePendingOrder } from "@/lib/bridge-orders";
-import { uid } from "@/lib/ids";
+import { runFtmoFollowPoll } from "@/lib/ftmo/follow-poll";
+import {
+  executeFtmoFollowPlan,
+  probeDestinationBroker,
+} from "@/lib/ftmo/follow-execute";
+import type { FollowObligation } from "@/lib/ftmo/follow-reconciliation";
+import { ACCOUNT_IDS } from "@/lib/seed";
 import {
   alphaModifyBlocked,
   ftmoLiveMasterSymbolAllowed,
@@ -71,7 +78,6 @@ import {
   COPY_FANOUT_SKIP,
   liveCopySlTpError,
   liveOrderArmed,
-  liveUs30SlError as followUs30SlError,
   masterLotsForGroup,
 } from "@/lib/copy-fanout";
 import { ALPHACAPITAL_LIVE_CONFIRM, ALPHACAPITAL_LIVE_PENDING } from "@/lib/alphacapital/types";
@@ -100,6 +106,7 @@ interface DeskApi {
   hydrateError: string | null;
   state: DeskState;
   busy: boolean;
+  followObligations: FollowObligation[];
   selectAccount: (id: string) => void;
   setMaster: (id: string) => void;
   updateAccount: (id: string, patch: Partial<TradingAccount>) => void;
@@ -131,10 +138,7 @@ interface DeskApi {
     positions: BridgeOpenPosition[]
   ) => void;
   rememberFtmoBridge: (positions: BridgeOpenPosition[], pendings: BridgePendingOrder[]) => void;
-  followFtmoTerminal: (
-    positions: BridgeOpenPosition[],
-    pendings: BridgePendingOrder[]
-  ) => Promise<void>;
+  followFtmoTerminal: () => Promise<void>;
 }
 
 const DeskContext = createContext<DeskApi | null>(null);
@@ -208,62 +212,6 @@ type ConfirmRefs = {
   ftt: string;
 };
 
-async function closeFollowGroup(
-  groupId: string,
-  refs: ConfirmRefs,
-  failures: string[]
-): Promise<void> {
-  const snapshot = getDeskSnapshot();
-  const targets = snapshot.positions.filter(
-    (row) => row.liveBroker && row.groupId === groupId
-  );
-  for (const row of targets) {
-    if (!row.liveBroker || COPY_FANOUT_SKIP.has(row.liveBroker) || row.liveBroker === "ftmo") {
-      dropLiveDeskRow(
-        row.id,
-        `follow · FTMO ticket ${row.liveOrder ?? "—"} · ${row.livePending ? "cancel" : "close"} local`,
-        row.livePending ? "cancel" : "close"
-      );
-      continue;
-    }
-    const symbol =
-      row.liveBroker === "wsf" && row.symbol === "EURUSD" ? "EURUSDc" : row.symbol;
-    const payload = await postLiveOrder(row.liveBroker, row.livePending ? "cancel" : "close", {
-      confirm: confirmFor(row.liveBroker, refs),
-      symbol,
-      side: row.side,
-      ticket: row.liveOrder ?? null,
-      orderType: row.orderType ?? (row.livePending ? (row.side === "sell" ? "sell_limit" : "buy_limit") : "market"),
-    });
-    const ms = payload.holdMs;
-    const ticket = payload.order ?? payload.ticket ?? row.liveOrder;
-    recordLiveHttpBlotter({
-      accountId: row.accountId,
-      role: "slave",
-      symbol,
-      side: row.side,
-      lots: row.lots,
-      price: row.entry,
-      orderType: row.orderType,
-      status: liveCloseAlreadyFlat(payload) ? "filled" : "error",
-      reason: liveCloseAlreadyFlat(payload)
-        ? `follow · FTMO ticket ${ticket ?? "—"} · HTTP ${row.livePending ? "cancel" : "close"} · ${ms ?? "—"}ms`
-        : payload.reason || `${row.liveBroker} live close failed`,
-      liveTicket: ticket ?? undefined,
-      latencyMs: ms,
-      httpAction: row.livePending ? "cancel" : "close",
-      groupId: row.groupId,
-    });
-    if (liveCloseAlreadyFlat(payload)) {
-      flattenPosition(row.id);
-    } else {
-      const reason = payload.reason || `${row.liveBroker} live close failed`;
-      markLiveCloseFailed(row.id, `${reason} — desk row kept`);
-      failures.push(`${row.liveBroker}: ${reason}`);
-    }
-  }
-}
-
 async function closeLiveGroup(
   positionId: string,
   refs: ConfirmRefs,
@@ -311,6 +259,11 @@ async function closeLiveGroup(
   }
 }
 
+function newDeskRequestId(broker: LiveBroker): string {
+  const rand = Math.random().toString(36).slice(2, 12);
+  return `desk-${broker}-${Date.now().toString(36)}-${rand}`.slice(0, 64);
+}
+
 async function postLiveOrder(
   broker: LiveBroker,
   action: "open" | "close" | "cancel" | "modify",
@@ -327,13 +280,14 @@ async function postLiveOrder(
   }
 ): Promise<LiveOrderResult> {
   const started = Date.now();
+  const requestId = newDeskRequestId(broker);
   if (COPY_FANOUT_SKIP.has(broker)) {
     const blocked = alphaModifyBlocked(broker, action);
     return {
       ok: false,
       source: "seven-desk",
       endpoint: endpointFor(broker, action === "modify" ? "modify" : "open"),
-      requestId: "",
+      requestId,
       stage: blocked?.stage ?? "skip",
       reason: blocked?.reason ?? "alpha capital is fetch-only — not copied",
       login: null,
@@ -357,6 +311,7 @@ async function postLiveOrder(
       body: JSON.stringify({
         live: true,
         confirm: input.confirm,
+        request_id: requestId,
         action,
         order_type: action === "open" ? orderType : undefined,
         symbol: input.symbol,
@@ -371,7 +326,11 @@ async function postLiveOrder(
       }),
     });
     const payload = (await response.json()) as LiveOrderResult;
-    return { ...payload, holdMs: payload.holdMs ?? Date.now() - started };
+    return {
+      ...payload,
+      requestId: payload.requestId || requestId,
+      holdMs: payload.holdMs ?? Date.now() - started,
+    };
   } catch (caught) {
     const timedOut =
       caught instanceof Error && (caught.name === "TimeoutError" || caught.name === "AbortError");
@@ -379,7 +338,7 @@ async function postLiveOrder(
       ok: false,
       source: "seven-desk",
       endpoint,
-      requestId: "",
+      requestId,
       stage: timedOut ? "timeout" : action,
       reason: timedOut
         ? "client deadline — live order route returned no JSON"
@@ -571,23 +530,24 @@ export function DeskProvider({ children }: { children: React.ReactNode }) {
     return null;
   }, []);
 
-  const fanOutLiveSlaves = useCallback(async (groupId: string) => {
-    const refs = {
-      wsf: wsfConfirm.current,
-      ftmo: ftmoConfirm.current,
-      fn: fnConfirm.current,
-      acg: acgConfirm.current,
-      fpips: fpipsConfirm.current,
-      neo: neoConfirm.current,
-      ftt: fttConfirm.current,
-    };
-    const snapshot = getDeskSnapshot();
-    const masterLots = masterLotsForGroup(snapshot, groupId);
-    const pending = pendingLiveSlaveEvents(snapshot, groupId);
-    await Promise.all(
-      pending.map(async (event) => {
+  const fanOutLiveSlaves = useCallback(
+    async (groupId: string, shouldContinue?: () => boolean) => {
+      const refs = {
+        wsf: wsfConfirm.current,
+        ftmo: ftmoConfirm.current,
+        fn: fnConfirm.current,
+        acg: acgConfirm.current,
+        fpips: fpipsConfirm.current,
+        neo: neoConfirm.current,
+        ftt: fttConfirm.current,
+      };
+      const snapshot = getDeskSnapshot();
+      const masterLots = masterLotsForGroup(snapshot, groupId);
+      const pending = pendingLiveSlaveEvents(snapshot, groupId);
+      for (const event of pending) {
+        if (shouldContinue && !shouldContinue()) return;
         const broker = brokerForPendingReason(event.reason);
-        if (!broker || COPY_FANOUT_SKIP.has(broker)) return;
+        if (!broker || COPY_FANOUT_SKIP.has(broker)) continue;
         const symbol =
           broker === "wsf" && event.symbol === "EURUSD" ? "EURUSDc" : event.symbol;
         try {
@@ -619,214 +579,67 @@ export function DeskProvider({ children }: { children: React.ReactNode }) {
             broker
           );
         }
-      })
-    );
-  }, []);
+      }
+    },
+    []
+  );
 
   const followFtmoTerminal = useCallback(
-    async (positions: BridgeOpenPosition[], pendings: BridgePendingOrder[]) => {
-      const snapshot = getDeskSnapshot();
-      if (!snapshot.ftmoFollowTerminal) return;
-      const refs = {
-        wsf: wsfConfirm.current,
-        ftmo: ftmoConfirm.current,
-        fn: fnConfirm.current,
-        acg: acgConfirm.current,
-        fpips: fpipsConfirm.current,
-        neo: neoConfirm.current,
-        ftt: fttConfirm.current,
-      };
-      const catchup = takeFollowSlaveCatchup();
-      const diff = diffFollowTickets(getFollowSession(), positions, pendings, snapshot.positions);
-      setFollowSession(diff.next);
-      const sltpErr = liveCopySlTpError(snapshot);
-      for (const action of diff.actions) {
-        if (action.kind === "open") {
-          const groupId =
-            diff.next.pendingToGroup.get(action.ticket) ?? diff.next.followGroups.get(action.ticket);
-          if (!groupId) continue;
-          const src =
-            action.source === "pending"
-              ? pendings.find((row) => row.ticket === action.ticket)
-              : positions.find((row) => row.ticket === action.ticket);
-          const us30Err = followUs30SlError(action.symbol, action.sl, true);
-          placeFollowMaster({
-            ticket: action.ticket,
-            symbol: action.symbol,
-            side: action.side,
-            lots: action.lots,
-            sl: action.sl,
-            tp: action.tp,
-            orderType: action.orderType,
-            livePending: action.livePending,
-            groupId,
-            price: src?.price ?? null,
-            skipSlaves: Boolean(sltpErr) || Boolean(us30Err),
+    async () => {
+      await runFtmoFollowPoll({
+        fetchReport: async () => {
+          const response = await fetch("/api/ftmo/probe?poll=1", { cache: "no-store" });
+          if (!response.ok) throw new Error(`FTMO probe failed (${response.status})`);
+          return response.json();
+        },
+        isArmed: () => getDeskSnapshot().ftmoFollowTerminal,
+        getGeneration: getFollowGeneration,
+        getDesk: getDeskSnapshot,
+        getSession: getFollowSession,
+        applyPlan: (plan) => {
+          rememberFtmoBridgeStore(plan.positions, plan.pendings);
+          ingestBridgePendingsStore(ACCOUNT_IDS.ftmo, "ftmo", plan.pendings);
+          ingestBridgePositionsStore(ACCOUNT_IDS.ftmo, "ftmo", plan.positions);
+          setFollowSession(plan.diff.next);
+        },
+        executeActions: async (plan, isStillArmed) => {
+          const refs = {
+            wsf: wsfConfirm.current,
+            ftmo: ftmoConfirm.current,
+            fn: fnConfirm.current,
+            acg: acgConfirm.current,
+            fpips: fpipsConfirm.current,
+            neo: neoConfirm.current,
+            ftt: fttConfirm.current,
+          };
+          await executeFtmoFollowPlan(plan, isStillArmed, {
+            getDesk: getDeskSnapshot,
+            postOrder: (broker, action, input) =>
+              postLiveOrder(broker, action, {
+                ...input,
+                confirm: confirmFor(broker, refs),
+              }),
+            probeBroker: probeDestinationBroker,
+            placeFollowMaster,
+            applyFollowTicketFill,
+            applyFollowLevels,
+            applyPositionModify,
+            applyLiveCopyResult,
+            dropLiveDeskRow,
+            flattenPosition,
+            markLiveCloseFailed,
+            recordLiveHttpBlotter,
+            patchDesk,
+            resolveGroup,
+            markFollowSlaveCatchup,
+            takeFollowSlaveCatchup,
+            fanOutLiveSlaves: (groupId, shouldContinue) =>
+              fanOutLiveSlaves(groupId, shouldContinue),
+            setActionError,
+            pendingReasonFor,
           });
-          if (sltpErr) {
-            const ftmo = getDeskSnapshot().accounts.find((row) => row.firmId === "ftmo");
-            recordLiveHttpBlotter({
-              accountId: ftmo?.id ?? snapshot.masterId,
-              role: "master",
-              symbol: action.symbol,
-              side: action.side,
-              lots: action.lots,
-              price: src?.price ?? 0,
-              orderType: action.orderType,
-              status: "error",
-              reason: `follow · FTMO ticket ${action.ticket} · ${sltpErr}`,
-              liveTicket: action.ticket,
-              httpAction: "send",
-              groupId,
-            });
-            continue;
-          }
-          if (us30Err) continue;
-          resolveGroup(groupId);
-          await fanOutLiveSlaves(groupId);
-          continue;
-        }
-        if (action.kind === "fill") {
-          applyFollowTicketFill({
-            pendingTicket: action.pendingTicket,
-            positionTicket: action.positionTicket,
-            groupId: action.groupId,
-            position: positions.find((row) => row.ticket === action.positionTicket),
-          });
-          markFollowSlaveCatchup(action.groupId);
-          continue;
-        }
-        if (action.kind === "close" || action.kind === "cancel") {
-          const failures: string[] = [];
-          await closeFollowGroup(action.groupId, refs, failures);
-          if (failures.length) setActionError(failures.join(" · "));
-          continue;
-        }
-        if (action.kind === "modify") {
-          applyFollowLevels(action.groupId, action.sl, action.tp);
-          const legs = getDeskSnapshot().positions.filter(
-            (row) =>
-              row.groupId === action.groupId &&
-              row.liveBroker &&
-              row.liveBroker !== "ftmo" &&
-              !COPY_FANOUT_SKIP.has(row.liveBroker)
-          );
-          for (const row of legs) {
-            if (!row.liveBroker) continue;
-            const symbol =
-              row.liveBroker === "wsf" && row.symbol === "EURUSD" ? "EURUSDc" : row.symbol;
-            const payload = await postLiveOrder(row.liveBroker, "modify", {
-              confirm: confirmFor(row.liveBroker, refs),
-              symbol,
-              side: row.side,
-              sl: action.sl,
-              tp: action.tp,
-              ticket: row.liveOrder ?? null,
-              orderType: "market",
-            });
-            const ms = payload.holdMs;
-            const ticket = payload.ticket ?? payload.position ?? row.liveOrder;
-            recordLiveHttpBlotter({
-              accountId: row.accountId,
-              role: "slave",
-              symbol,
-              side: row.side,
-              lots: row.lots,
-              price: row.entry,
-              orderType: row.orderType,
-              status: payload.ok ? "filled" : "error",
-              reason: payload.ok
-                ? `follow · FTMO ticket ${action.ticket} · HTTP modify · ticket ${ticket ?? "—"} · ${ms ?? "—"}ms`
-                : `follow · FTMO ticket ${action.ticket} · ${payload.reason || `${row.liveBroker} modify failed`}`,
-              liveTicket: ticket ?? undefined,
-              latencyMs: ms,
-              httpAction: "modify",
-              groupId: action.groupId,
-            });
-            if (payload.ok) applyPositionModify(row.id, action.sl, action.tp);
-          }
-        }
-      }
-      for (const groupId of catchup) {
-        const pendingSlaves = getDeskSnapshot().positions.filter(
-          (row) =>
-            row.groupId === groupId &&
-            row.liveBroker &&
-            row.liveBroker !== "ftmo" &&
-            !COPY_FANOUT_SKIP.has(row.liveBroker) &&
-            row.livePending
-        );
-        for (const row of pendingSlaves) {
-          if (!row.liveBroker) continue;
-          // Const keeps the LiveBroker narrowing across await (next build typecheck).
-          const broker = row.liveBroker;
-          const symbol =
-            broker === "wsf" && row.symbol === "EURUSD" ? "EURUSDc" : row.symbol;
-          const cancelled = await postLiveOrder(broker, "cancel", {
-            confirm: confirmFor(broker, refs),
-            symbol,
-            side: row.side,
-            ticket: row.liveOrder ?? null,
-            orderType: row.orderType ?? (row.side === "sell" ? "sell_limit" : "buy_limit"),
-          });
-          recordLiveHttpBlotter({
-            accountId: row.accountId,
-            role: "slave",
-            symbol,
-            side: row.side,
-            lots: row.lots,
-            price: row.entry,
-            orderType: row.orderType,
-            status: liveCloseAlreadyFlat(cancelled) ? "filled" : "error",
-            reason: liveCloseAlreadyFlat(cancelled)
-              ? `follow · FTMO ticket ${row.liveOrder ?? "—"} · HTTP cancel · ${cancelled.holdMs ?? "—"}ms`
-              : cancelled.reason || `${broker} cancel failed`,
-            liveTicket: row.liveOrder,
-            latencyMs: cancelled.holdMs,
-            httpAction: "cancel",
-            groupId,
-          });
-          if (!liveCloseAlreadyFlat(cancelled)) {
-            markLiveCloseFailed(row.id, `${cancelled.reason || "cancel failed"} — desk row kept`);
-            continue;
-          }
-          flattenPosition(row.id);
-          const eventId = uid("blt");
-          patchDesk((current) => ({
-            ...current,
-            blotter: [
-              {
-                id: eventId,
-                groupId,
-                accountId: row.accountId,
-                role: "slave" as const,
-                symbol,
-                side: row.side,
-                lots: row.lots,
-                requestedPrice: row.entry,
-                orderType: "market" as const,
-                sl: row.sl,
-                tp: row.tp,
-                status: "queued" as const,
-                reason: pendingReasonFor(broker),
-                createdAt: Date.now(),
-                updatedAt: Date.now(),
-              },
-              ...current.blotter,
-            ].slice(0, 200),
-          }));
-          const opened = await postLiveOrder(broker, "open", {
-            confirm: confirmFor(broker, refs),
-            symbol,
-            side: row.side,
-            volume: row.lots,
-            sl: row.sl,
-            tp: row.tp,
-            orderType: "market",
-          });
-          applyLiveCopyResult(eventId, opened, broker);
-        }
-      }
+        },
+      });
     },
     [fanOutLiveSlaves]
   );
@@ -860,7 +673,7 @@ export function DeskProvider({ children }: { children: React.ReactNode }) {
         return "FTMO live master is armed but FTMO is not the master.";
       }
       if (!ftmoLiveMasterSymbolAllowed(input.symbol)) {
-        return "FTMO live master is EURUSD or US30 family only.";
+        return "FTMO live master is EURUSD, US30, NAS100, or gold.";
       }
       const liveSymbol = input.symbol === "EURUSDc" ? "EURUSD" : input.symbol;
       setBusy(true);
@@ -1081,6 +894,7 @@ export function DeskProvider({ children }: { children: React.ReactNode }) {
       state,
       busy,
       actionError,
+      followObligations: getFollowObligations(),
       selectAccount,
       setMaster,
       updateAccount,

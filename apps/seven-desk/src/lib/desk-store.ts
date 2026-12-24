@@ -6,6 +6,7 @@ import {
   applyWsfLiveFill,
   closePosition,
   createFollowSession,
+  reconstructFollowSession,
   defaultCopySettings,
   dropDeskPosition,
   markLiveCloseError,
@@ -14,13 +15,16 @@ import {
   placeMasterTrade,
   recordHttpBlotter,
   resolveQueuedCopies,
-  snapshotFollowBaseline,
   applyLiveModify,
   upsertSnapshotPendings,
   upsertSnapshotPositions,
   type FollowSession,
 } from "@/lib/copy-engine";
 import type { BridgeOpenPosition, BridgePendingOrder } from "@/lib/bridge-orders";
+import {
+  FollowObligationBook,
+  type FollowObligation,
+} from "@/lib/ftmo/follow-reconciliation";
 import type { LiveBroker, LiveOrderResult } from "@/lib/live-order/types";
 import { ACCOUNT_IDS, seedDesk } from "@/lib/seed";
 import { slaveLiveCopyArmed } from "@/lib/copy-fanout";
@@ -40,7 +44,9 @@ let hydrated = false;
 let clientReleased = false;
 const listeners = new Set<() => void>();
 
-let followSession: FollowSession = createFollowSession();
+const followObligations = new FollowObligationBook();
+let followSession: FollowSession = createFollowSession([], [], [], followObligations);
+let followGeneration = 0;
 const followSlaveCatchup = new Set<string>();
 let lastFtmoPositions: BridgeOpenPosition[] = [];
 let lastFtmoPendings: BridgePendingOrder[] = [];
@@ -239,8 +245,22 @@ export function getFollowSession(): FollowSession {
   return followSession;
 }
 
+/** Monotonic arm/disarm epoch used to invalidate in-flight follow polls. */
+export function getFollowGeneration(): number {
+  return followGeneration;
+}
+
+function bumpFollowGeneration() {
+  followGeneration += 1;
+}
+
 export function setFollowSession(next: FollowSession) {
   followSession = next;
+}
+
+/** Unresolved per-destination follow obligations for operator display. */
+export function getFollowObligations(): FollowObligation[] {
+  return followObligations.all();
 }
 
 export function takeFollowSlaveCatchup(): string[] {
@@ -253,30 +273,20 @@ export function markFollowSlaveCatchup(groupId: string) {
   followSlaveCatchup.add(groupId);
 }
 
-function baselineTicketsAtArm(current: DeskState): Set<number> {
-  const tickets = snapshotFollowBaseline(lastFtmoPositions, lastFtmoPendings);
-  for (const row of current.positions) {
-    if (row.liveBroker === "ftmo" && row.liveOrder && row.liveOrder > 0) {
-      tickets.add(row.liveOrder);
-    }
-  }
-  return tickets;
-}
-
 export function clearFollowSession() {
-  followSession = createFollowSession();
+  bumpFollowGeneration();
+  followObligations.clear();
+  followSession = createFollowSession([], [], [], followObligations);
   followSlaveCatchup.clear();
 }
 
 export function setFtmoFollowTerminal(enabled: boolean) {
   patchDesk((current) => {
-    if (enabled) {
-      followSession = createFollowSession(baselineTicketsAtArm(current));
-      followSlaveCatchup.clear();
-    } else {
-      followSession = createFollowSession();
-      followSlaveCatchup.clear();
-    }
+    bumpFollowGeneration();
+    followSession = enabled
+      ? reconstructFollowSession(current.positions, followObligations)
+      : createFollowSession([], [], [], followObligations);
+    followSlaveCatchup.clear();
     return { ...current, ftmoFollowTerminal: enabled };
   });
 }
@@ -404,7 +414,9 @@ export function applyPositionModify(
 export function resetDemo() {
   clearDesk();
   persistError = null;
-  followSession = createFollowSession();
+  bumpFollowGeneration();
+  followObligations.clear();
+  followSession = createFollowSession([], [], [], followObligations);
   followSlaveCatchup.clear();
   persist(applyQuoteMarks(seedDesk()));
 }

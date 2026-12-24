@@ -7,6 +7,8 @@ import {
 } from "@/lib/bridge-freshness";
 import { WSF_EXPECTED_LOGIN } from "@/lib/wsf/constants";
 import { parseOpenPositions, parsePendingOrders, type BridgePendingOrder } from "@/lib/bridge-orders";
+import { readBridgeOrderResult, readBridgeSnapshotFromDirs } from "@/lib/bridge-orders-read";
+import type { BridgeOrderResult } from "@/lib/bridge-orders";
 import type { WsfDealRow, WsfFetchedAccount, WsfPositionRow } from "@/lib/wsf/types";
 import type { WsfOperatorEnv } from "@/lib/wsf/env";
 
@@ -17,6 +19,10 @@ export interface Mt5FileSnapshot {
   deals: WsfDealRow[];
   note: string;
   freshness: BridgeFreshness;
+  fetchedAt: string | null;
+  snapshotComplete: boolean;
+  snapshotIssues: string[];
+  orderResult: BridgeOrderResult | null;
 }
 
 const BRAND_DIRS = ["WSFmarkets MT5 Terminal"];
@@ -154,6 +160,8 @@ function snapshotFreshness(env: WsfOperatorEnv): BridgeFreshness {
 
 export function readMt5FileBackend(env: WsfOperatorEnv): Mt5FileSnapshot {
   const freshness = snapshotFreshness(env);
+  const bridgeSnapshot = readBridgeSnapshotFromDirs(bridgeDirs(env), freshness);
+  const orderResult = readBridgeOrderResult(bridgeDirs(env));
   if (env.mt5Backend && env.mt5Backend !== "file") {
     return {
       book: null,
@@ -162,6 +170,10 @@ export function readMt5FileBackend(env: WsfOperatorEnv): Mt5FileSnapshot {
       deals: [],
       note: `MT5_BACKEND=${env.mt5Backend} is not a file snapshot — skipped.`,
       freshness,
+      fetchedAt: null,
+      snapshotComplete: false,
+      snapshotIssues: ["not_file_backend"],
+      orderResult,
     };
   }
 
@@ -194,13 +206,23 @@ export function readMt5FileBackend(env: WsfOperatorEnv): Mt5FileSnapshot {
         deals = parseDealsCsv(readFileSync(dealsCsv, "utf8"), login);
       }
       if (book || positions.length || pendingOrders.length || deals.length) {
+        const completePositions = bridgeSnapshot.complete
+          ? parsePositions(bridgeSnapshot.positions, login)
+          : positions;
+        const completePendings = bridgeSnapshot.complete
+          ? bridgeSnapshot.pendings
+          : pendingOrders;
         return {
           book,
-          positions,
-          pendingOrders,
+          positions: completePositions,
+          pendingOrders: completePendings,
           deals,
-          note: `Read Mt5ArchBridge snapshot (${positions.length} position(s), ${pendingOrders.length} pending(s), ${deals.length} deal(s)). orders.json is OrdersTotal; positions.json is PositionsTotal. Path not printed.`,
+          note: `Read Mt5ArchBridge snapshot (${completePositions.length} position(s), ${completePendings.length} pending(s), ${deals.length} deal(s)). orders.json is OrdersTotal; positions.json is PositionsTotal. Path not printed.`,
           freshness,
+          fetchedAt: bridgeSnapshot.fetchedAt,
+          snapshotComplete: bridgeSnapshot.complete,
+          snapshotIssues: bridgeSnapshot.issues,
+          orderResult,
         };
       }
     } catch {
@@ -220,5 +242,9 @@ export function readMt5FileBackend(env: WsfOperatorEnv): Mt5FileSnapshot {
         : `MT5_BACKEND=file but no Mt5ArchBridge snapshot on this host (${found} candidate file(s)). Use ~/.mt5-wsf + scripts/16-use-broker.sh wsf.`
       : "No MT5 file-backend snapshot configured.",
     freshness,
+    fetchedAt: bridgeSnapshot.fetchedAt,
+    snapshotComplete: bridgeSnapshot.complete,
+    snapshotIssues: bridgeSnapshot.issues,
+    orderResult,
   };
 }

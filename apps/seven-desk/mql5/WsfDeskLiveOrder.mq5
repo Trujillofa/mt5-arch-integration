@@ -207,6 +207,29 @@ bool IsUs30Family(const string symbol)
            u == "DJ30CASH" || u == "DJI30" || u == "WS30");
   }
 
+bool IsGoldFamily(const string symbol)
+  {
+   string u = symbol;
+   StringToUpper(u);
+   StringReplace(u, ".", "");
+   StringReplace(u, "_", "");
+   StringReplace(u, "-", "");
+   return (u == "XAUUSD" || u == "XAUUSDC" || u == "XAUUSDR" || u == "XAUUSDM" ||
+           u == "XAUUSDPRO" || u == "GOLD");
+  }
+
+bool IsNas100Family(const string symbol)
+  {
+   string u = symbol;
+   StringToUpper(u);
+   StringReplace(u, ".", "");
+   StringReplace(u, "_", "");
+   StringReplace(u, "-", "");
+   return (u == "NAS100" || u == "NAS100CASH" || u == "NAS100C" || u == "USTEC" ||
+           u == "USTECC" || u == "US100" || u == "US100CASH" || u == "NDX100" ||
+           u == "NASDAQ");
+  }
+
 bool SelectUs30Variant(string &symbol)
   {
    // WSF Market Watch name is DJ30.c (login 149736 @ WSFmarkets-Server).
@@ -239,9 +262,44 @@ bool ResolveSymbol(string &symbol, const long login, const string server)
                            login, server, GetLastError(), symbol));
       return false;
      }
+   if(IsGoldFamily(symbol))
+     {
+      string gvars[] = {"XAUUSD","XAUUSDc","GOLD","XAUUSD.r","XAUUSDm","XAUUSD.pro"};
+      bool gok = (symbol != "" && SymbolSelect(symbol, true));
+      if(!gok)
+        {
+         for(int gi = 0; gi < ArraySize(gvars); gi++)
+           {
+            if(SymbolSelect(gvars[gi], true))
+              { symbol = gvars[gi]; gok = true; break; }
+           }
+        }
+      if(gok) return true;
+      WriteResult(FailJson("symbol", "gold not in catalog — SymbolSelect failed",
+                           login, server, GetLastError(), symbol));
+      return false;
+     }
+   if(IsNas100Family(symbol))
+     {
+      string nvars[] = {"NAS100","NAS100.cash","NAS100.Cash","NAS100c","NAS100.c",
+                        "USTEC","USTEC.c","US100","US100.cash","NDX100","NASDAQ"};
+      bool nok = (symbol != "" && SymbolSelect(symbol, true));
+      if(!nok)
+        {
+         for(int ni = 0; ni < ArraySize(nvars); ni++)
+           {
+            if(SymbolSelect(nvars[ni], true))
+              { symbol = nvars[ni]; nok = true; break; }
+           }
+        }
+      if(nok) return true;
+      WriteResult(FailJson("symbol", "NAS100 family not in catalog — SymbolSelect failed",
+                           login, server, GetLastError(), symbol));
+      return false;
+     }
    if(symbol != "EURUSDc" && symbol != "EURUSD")
      {
-      WriteResult(FailJson("symbol", "symbol not allowed — EURUSDc/EURUSD or US30 family",
+      WriteResult(FailJson("symbol", "symbol not allowed — EURUSD, US30, NAS100, or gold",
                            login, server, 0, symbol));
       return false;
      }
