@@ -102,7 +102,7 @@ proves (or disproves) that history forecasts equal what was visible before relea
 
 **Build:**
 
-- Bridge EA addition (bump `BRIDGE_VERSION` to 1.30): every `InpCalendarSnapshotMin`
+- Bridge EA addition (bump `BRIDGE_VERSION` to 1.31): every `InpCalendarSnapshotMin`
   (default 30) minutes, and only on the writer instance, call
   `CalendarValueLast(change_id, values)` for the configured countries; write changed
   values to `calendar_changes.jsonl` (append) with `snapshot_server_time` and

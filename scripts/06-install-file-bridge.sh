@@ -8,6 +8,7 @@ source "$SCRIPT_DIR/lib.sh"
 load_dotenv
 export_wine_env
 require_cmd wine
+require_cmd timeout
 
 SRC="$REPO_ROOT/mql5/Mt5ArchBridge.mq5"
 TERM="$(find_terminal64 || true)"
@@ -46,18 +47,16 @@ cp -f "$REPO_ROOT/mql5/Include/DeskOrderBridge.mqh" \
   "$INCLUDE_DIR/DeskOrderBridge.mqh"
 cp -f "$REPO_ROOT/mql5/Include/DeskControl.mqh" \
   "$INCLUDE_DIR/DeskControl.mqh"
-cp -f "$SRC" "$EXPERTS/Mt5ArchBridge.mq5"
-info "Copied EA source to $EXPERTS/Mt5ArchBridge.mq5"
+info "Copied bridge includes to $INCLUDE_DIR"
 # Verify deploy (gating for install path)
-[[ -f "$EXPERTS/Mt5ArchBridge.mq5" ]] || die "copy failed"
-if ! grep -q 'EventSetTimer' "$EXPERTS/Mt5ArchBridge.mq5"; then
-  die "deployed EA missing EventSetTimer (second-based refresh)"
+if ! grep -q 'EventSetTimer' "$SRC"; then
+  die "source EA missing EventSetTimer (second-based refresh)"
 fi
-if ! grep -q 'OnTick' "$EXPERTS/Mt5ArchBridge.mq5"; then
-  die "deployed EA missing OnTick backup path"
+if ! grep -q 'OnTick' "$SRC"; then
+  die "source EA missing OnTick backup path"
 fi
-if ! grep -q 'FileBridgeSnapshots.mqh' "$EXPERTS/Mt5ArchBridge.mq5"; then
-  die "deployed EA missing FileBridgeSnapshots.mqh include"
+if ! grep -q 'FileBridgeSnapshots.mqh' "$SRC"; then
+  die "source EA missing FileBridgeSnapshots.mqh include"
 fi
 if ! grep -q 'FxResolveSymbol' "$INCLUDE_DIR/FileBridgeSnapshots.mqh"; then
   die "FileBridgeSnapshots.mqh missing FxResolveSymbol (explicit registry)"
@@ -68,8 +67,8 @@ fi
 if ! grep -q 'terminal_connected' "$INCLUDE_DIR/FileBridgeSnapshots.mqh"; then
   die "FileBridgeSnapshots.mqh missing terminal_connected account field"
 fi
-if ! grep -q 'DeskOrderProcessIfRequested' "$EXPERTS/Mt5ArchBridge.mq5"; then
-  die "deployed EA missing DeskOrderProcessIfRequested (in-process desk limits)"
+if ! grep -q 'DeskOrderProcessIfRequested' "$SRC"; then
+  die "source EA missing DeskOrderProcessIfRequested (in-process desk limits)"
 fi
 if ! grep -q 'TRADE_ACTION_SLTP' "$INCLUDE_DIR/DeskOrderBridge.mqh"; then
   die "DeskOrderBridge.mqh missing TRADE_ACTION_SLTP (position modify)"
@@ -104,44 +103,42 @@ cleanup_candidate() {
 }
 trap cleanup_candidate EXIT
 if [[ -z "$METAEDITOR" ]]; then
-  warn "MetaEditor64.exe missing — source deployed; compile with F7 when MetaEditor is available"
-else
-  info "Compiling candidate with MetaEditor (old ex5 stays in place until success)..."
-  cp -f "$SRC" "$CAND_MQ5"
-  (
-    cd "$EXPERTS"
-    wine "$METAEDITOR" /compile:"Mt5ArchBridge.candidate.mq5" /log 2>/dev/null || true
-  ) &
-  compile_pid=$!
-  for _ in $(seq 1 40); do
-    if [[ -f "$CAND_EX5" ]]; then
-      break
-    fi
-    sleep 0.5
-  done
-  wait "$compile_pid" 2>/dev/null || true
-  if [[ ! -f "$CAND_EX5" ]]; then
-    [[ -f "$CAND_LOG" ]] && { info "compile log:"; iconv -f UTF-16 -t UTF-8 "$CAND_LOG" 2>/dev/null | tail -30 || tr -d '\000' <"$CAND_LOG" | tail -30; }
-    die "candidate compile failed — old ex5 preserved; open MetaEditor and compile Mt5ArchBridge.mq5 (F7)"
-  fi
-  if [[ "$CAND_EX5" -ot "$CAND_MQ5" ]]; then
-    die "candidate ex5 is older than candidate mq5 — old ex5 preserved"
-  fi
-  mv -f "$CAND_EX5" "$EX5"
-  info "Compiled OK: $EX5 ($(stat -c%s "$EX5") bytes)"
+  die "MetaEditor64.exe missing — cannot compile; old ex5 preserved (no stale source deployed)"
 fi
 
-if [[ -f "$EX5" ]]; then
-  # Reject binaries older than the source we just deployed
-  if [[ "$EX5" -ot "$EXPERTS/Mt5ArchBridge.mq5" ]]; then
-    warn "ex5 is older than mq5 — compile may have failed; open MetaEditor and F7"
-    [[ -f "$LOG" ]] && { info "compile log:"; iconv -f UTF-16 -t UTF-8 "$LOG" 2>/dev/null | tail -20 || tr -d '\000' <"$LOG" | tail -20; }
-  else
-    info "Deployed binary: $EX5 ($(stat -c%s "$EX5") bytes)"
-  fi
-else
-  warn "ex5 not found yet — open MetaEditor and compile manually (F7) if needed"
+info "Compiling candidate with MetaEditor (old ex5 stays in place until success)..."
+cp -f "$SRC" "$CAND_MQ5"
+set +e
+(
+  cd "$EXPERTS"
+  timeout 90s wine "$METAEDITOR" /compile:"Mt5ArchBridge.candidate.mq5" /log 2>/dev/null
+)
+compile_status=$?
+set -e
+if [[ "$compile_status" -eq 124 ]]; then
+  die "MetaEditor timed out after 90s — old ex5 preserved"
+fi
+if [[ -f "$CAND_LOG" ]]; then
+  cp -f "$CAND_LOG" "$LOG"
+fi
+if [[ ! -f "$CAND_EX5" ]]; then
   [[ -f "$LOG" ]] && { info "compile log:"; iconv -f UTF-16 -t UTF-8 "$LOG" 2>/dev/null | tail -30 || tr -d '\000' <"$LOG" | tail -30; }
+  die "candidate compile failed — old ex5 preserved; rerun this installer after fixing the compile"
+fi
+if [[ "$CAND_EX5" -ot "$CAND_MQ5" ]]; then
+  die "candidate ex5 is older than candidate mq5 — old ex5 preserved"
+fi
+cp -f "$SRC" "$EXPERTS/Mt5ArchBridge.mq5"
+mv -f "$CAND_EX5" "$EX5"
+info "Deployed source + binary: $EXPERTS/Mt5ArchBridge.mq5, $EX5 ($(stat -c%s "$EX5") bytes)"
+
+HB="$TERM_DIR/MQL5/Files/mt5_arch/heartbeat.txt"
+if [[ -f "$HB" ]]; then
+  running_version="$(tr -d '\000' <"$HB" | grep -o 'version=[0-9.]*' | tail -1 || true)"
+  info "Running bridge heartbeat: ${running_version:-version=unknown}"
+  if [[ "$running_version" != "version=1.30" ]]; then
+    warn "Terminal is still running ${running_version:-an older build}; restart it to load v1.30"
+  fi
 fi
 # Ensure output dir exists for EA
 mkdir -p "$TERM_DIR/MQL5/Files/mt5_arch"/{orders_in,orders_out}

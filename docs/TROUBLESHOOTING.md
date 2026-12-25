@@ -252,8 +252,8 @@ UTF-8. A broker-set comment with an accented character is therefore not valid
 UTF-8; the reader decodes UTF-8 first and falls back to cp1252, so one such byte
 does not cost the whole dump.
 
-1. `./scripts/06-install-file-bridge.sh`
-2. In MetaEditor: open `MQL5/Experts/Mt5ArchBridge.mq5` → **Compile (F7)** → must produce `.ex5`
+1. `./scripts/06-install-file-bridge.sh` — compiles a candidate `.ex5` first and replaces the live binary only on success
+2. If the installer reports a compile failure, fix the error and rerun it; do not compile directly to the live `.ex5`
 3. Navigator → Expert Advisors → **Mt5ArchBridge** → drag onto a chart
 4. Enable Algo Trading (green) and “Allow live trading” on the EA
 5. Confirm files appear:

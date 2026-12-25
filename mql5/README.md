@@ -22,11 +22,11 @@
 | `Include/FxSymbolRegistry.mqh` | Generated explicit broker → symbol maps (no suffix walk) |
 | `Scripts/ExportSymbolCapabilities.mq5` | Read-only symbol capability dump (no orders) |
 | `Scripts/ExportSymbolSyncAudit.mq5` | Read-only H1 calendar / spread sync audit (no orders) |
-| `Mt5ArchBridge.mq5` | File bridge EA for Linux Python (v1.23) |
+| `Mt5ArchBridge.mq5` | File bridge EA for Linux Python (v1.30) |
 | `Files/forex_sr_levels.csv` | Generated S/R level table — see below |
 | `pine/*.pine` | TradingView observe-only ports + `UniversalOverlay.pine` family switcher — [pine/README.md](pine/README.md). Merge ≠ deploy; not a live host. |
 
-### Mt5ArchBridge symbols (v1.23)
+### Mt5ArchBridge symbols (v1.30)
 
 `InpBroker` is **required** (`vantage|fpmarkets|exness|wsf`).
 `InpSymbols` / `InpHistorySymbol` use **canonical** names (`EURUSD,GBPUSD,USDJPY,XAUUSD,BTCUSD`).
