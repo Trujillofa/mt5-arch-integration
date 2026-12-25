@@ -153,7 +153,7 @@ Official Linux install only covers the **terminal under Wine**. For Linux-native
 
 ```bash
 ./scripts/06-install-file-bridge.sh
-# MetaEditor: open Experts/Mt5ArchBridge.mq5 → F7 compile
+# ./scripts/06-install-file-bridge.sh compiles a candidate; F7 direct-to-live is not used
 # Drag EA onto a chart, Algo Trading green
 uv run mt5-arch candles EURUSD --tf H1 --count 20
 ```

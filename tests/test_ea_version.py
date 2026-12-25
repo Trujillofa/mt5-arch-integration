@@ -99,16 +99,24 @@ def test_bridge_installer_compiles_candidate_before_replacing() -> None:
     text = INSTALL_BRIDGE.read_text(encoding="utf-8")
     assert "Mt5ArchBridge.candidate.mq5" in text
     assert "Mt5ArchBridge.candidate.ex5" in text
-    assert "timeout 90s wine" in text
-    assert "cannot compile; old ex5 preserved" in text
+    assert "timeout -k 10s 90s wine" in text
+    assert "cannot compile; no source or includes were replaced" in text
     assert 'rm -f "$EX5"' not in text, "installer must not delete the live ex5 before compile"
     assert 'mv -f "$CAND_EX5" "$EX5"' in text
     assert "old ex5 preserved" in text
-    assert text.index('cp -f "$SRC" "$EXPERTS/Mt5ArchBridge.mq5"') > text.index(
-        'if [[ ! -f "$CAND_EX5" ]]'
+    assert text.index('if [[ -z "$METAEDITOR" ]]') < text.index(
+        'cp -f "$REPO_ROOT/mql5/Include/FxSymbolRegistry.mqh"'
     )
+    assert "timeout compile log" in text
     assert 'cp -f "$CAND_LOG" "$LOG"' in text
+    assert "SRC_VERSION" in text
+    assert "Heartbeat is ${age}s old" in text
     assert "Running bridge heartbeat" in text
+
+
+def test_login_bridge_does_not_swallow_installer_failure() -> None:
+    text = (ROOT / "scripts" / "13-force-login-bridge.sh").read_text(encoding="utf-8")
+    assert '"$SCRIPT_DIR/06-install-file-bridge.sh" || warn' not in text
 
 
 def test_bulk_installer_deploys_desk_control() -> None:

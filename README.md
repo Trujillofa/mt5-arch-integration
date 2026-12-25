@@ -70,7 +70,7 @@ In the MT5 window:
 
 1. **Algo Trading** toolbar button → **green**
 2. Tools → Options → Expert Advisors → allow algorithmic trading
-3. MetaEditor (F4) → open `Experts/Mt5ArchBridge.mq5` → **Compile (F7)**
+3. `./scripts/06-install-file-bridge.sh` compiles a candidate and replaces the live EA only on success — do not compile F7 directly to the live `.ex5`
 4. Navigator → Expert Advisors → **Mt5ArchBridge** → drag onto any chart
 5. Window → **Tile Windows** (clears large black empty chart area)
 

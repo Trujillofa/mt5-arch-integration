@@ -196,7 +196,7 @@ PY
 
 # Deploy EA source + attach to Default chart profile
 info "Installing file-bridge EA on Default chart profile"
-"$SCRIPT_DIR/06-install-file-bridge.sh" || warn "EA compile script warned; continuing if .ex5 exists"
+"$SCRIPT_DIR/06-install-file-bridge.sh"
 [[ -f "$EXPERTS/Mt5ArchBridge.ex5" ]] || die "Mt5ArchBridge.ex5 missing after install"
 
 python3 - <<'PY'

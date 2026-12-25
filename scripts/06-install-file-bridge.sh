@@ -26,6 +26,9 @@ for cand in \
 do
   if [[ -f "$cand" ]]; then METAEDITOR="$cand"; break; fi
 done
+if [[ -z "$METAEDITOR" ]]; then
+  die "MetaEditor64.exe missing — cannot compile; no source or includes were replaced"
+fi
 
 [[ -f "$SRC" ]] || die "missing $SRC"
 # Create Experts dir if prefix exists but tree incomplete
@@ -102,21 +105,22 @@ cleanup_candidate() {
   rm -f "$CAND_MQ5" "$CAND_EX5" "$CAND_LOG"
 }
 trap cleanup_candidate EXIT
-if [[ -z "$METAEDITOR" ]]; then
-  die "MetaEditor64.exe missing — cannot compile; old ex5 preserved (no stale source deployed)"
-fi
 
 info "Compiling candidate with MetaEditor (old ex5 stays in place until success)..."
 cp -f "$SRC" "$CAND_MQ5"
 set +e
 (
   cd "$EXPERTS"
-  timeout 90s wine "$METAEDITOR" /compile:"Mt5ArchBridge.candidate.mq5" /log 2>/dev/null
+  timeout -k 10s 90s wine "$METAEDITOR" /compile:"Mt5ArchBridge.candidate.mq5" /log 2>/dev/null
 )
 compile_status=$?
 set -e
-if [[ "$compile_status" -eq 124 ]]; then
-  die "MetaEditor timed out after 90s — old ex5 preserved"
+if [[ "$compile_status" -eq 124 || "$compile_status" -eq 137 ]]; then
+  if [[ -f "$CAND_LOG" ]]; then
+    cp -f "$CAND_LOG" "$LOG"
+    info "timeout compile log:"; iconv -f UTF-16 -t UTF-8 "$LOG" 2>/dev/null | tail -30 || tr -d '\000' <"$LOG" | tail -30
+  fi
+  die "MetaEditor timed out after 90s (killed after 10s) — old ex5 preserved"
 fi
 if [[ -f "$CAND_LOG" ]]; then
   cp -f "$CAND_LOG" "$LOG"
@@ -133,11 +137,17 @@ mv -f "$CAND_EX5" "$EX5"
 info "Deployed source + binary: $EXPERTS/Mt5ArchBridge.mq5, $EX5 ($(stat -c%s "$EX5") bytes)"
 
 HB="$TERM_DIR/MQL5/Files/mt5_arch/heartbeat.txt"
+SRC_VERSION="$(sed -n 's/^#define BRIDGE_VERSION "\([0-9.]*\)"/\1/p' "$SRC" | head -1)"
 if [[ -f "$HB" ]]; then
+  age=$(( $(date +%s) - $(stat -c %Y "$HB") ))
   running_version="$(tr -d '\000' <"$HB" | grep -o 'version=[0-9.]*' | tail -1 || true)"
-  info "Running bridge heartbeat: ${running_version:-version=unknown}"
-  if [[ "$running_version" != "version=1.30" ]]; then
-    warn "Terminal is still running ${running_version:-an older build}; restart it to load v1.30"
+  if [[ "$age" -le 60 ]]; then
+    info "Running bridge heartbeat: ${running_version:-version=unknown} (${age}s old)"
+    if [[ "$running_version" != "version=${SRC_VERSION}" ]]; then
+      warn "Terminal is still running ${running_version:-an older build}; restart it to load v${SRC_VERSION}"
+    fi
+  else
+    warn "Heartbeat is ${age}s old — not reporting it as the running EA; restart the terminal to load v${SRC_VERSION}"
   fi
 fi
 # Ensure output dir exists for EA
