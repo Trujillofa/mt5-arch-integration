@@ -58,6 +58,6 @@ price a symbol without one.
 
 ## Deploy note
 
-MQL5 is compiled in MetaEditor (F7) and deployed per Wine prefix through
-`./scripts/18-install-forex-indicator.sh`. CI only runs the static contract
-tests in `tests/test_desk_control_gate.py`.
+MQL5 is compiled by `./scripts/06-install-file-bridge.sh` using a candidate `.ex5`;
+script 18 only copies includes, EAs, indicators and scripts. CI runs the static
+contract tests in `tests/test_desk_control_gate.py`.

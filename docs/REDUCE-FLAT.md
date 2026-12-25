@@ -68,5 +68,6 @@ assuming. A partial close on a hedging account returns `stage:"reduced"` with
 ## Not automatic
 
 The EA only acts when a request file is present; there is no local risk logic,
-no timer-driven flatten, and no Kafka/Seven Desk wiring. Deploy requires F7
-compile + `./scripts/18-install-forex-indicator.sh` per prefix.
+no timer-driven flatten, and no Kafka/Seven Desk wiring. Deploy the bridge with
+`./scripts/06-install-file-bridge.sh` (candidate compile, old binary preserved on
+failure); use script 18 only to copy indicators/scripts/includes.
