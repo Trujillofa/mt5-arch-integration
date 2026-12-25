@@ -36,6 +36,7 @@ CANDIDATES=(
 SRC_INC=(
   "${ROOT}/mql5/Include/ForexUtils.mqh"
   "${ROOT}/mql5/Include/FxSymbolRegistry.mqh"
+  "${ROOT}/mql5/Include/DeskControl.mqh"
   "${ROOT}/mql5/Include/DeskOrderBridge.mqh"
   "${ROOT}/mql5/Include/FileBridgeSnapshots.mqh"
   "${ROOT}/mql5/Include/IndexSessionUtils.mqh"

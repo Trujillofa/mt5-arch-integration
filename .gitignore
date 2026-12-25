@@ -143,3 +143,7 @@ state/
 
 # Tick-spread exports (bulk raw CSV/JSON stays local; reports are outputs)
 results/broker_costs/exports/
+
+# Credential-like local backups
+.env.broker.bak*
+.cursor/*.bak*

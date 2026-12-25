@@ -44,6 +44,8 @@ cp -f "$REPO_ROOT/mql5/Include/FileBridgeSnapshots.mqh" \
   "$INCLUDE_DIR/FileBridgeSnapshots.mqh"
 cp -f "$REPO_ROOT/mql5/Include/DeskOrderBridge.mqh" \
   "$INCLUDE_DIR/DeskOrderBridge.mqh"
+cp -f "$REPO_ROOT/mql5/Include/DeskControl.mqh" \
+  "$INCLUDE_DIR/DeskControl.mqh"
 cp -f "$SRC" "$EXPERTS/Mt5ArchBridge.mq5"
 info "Copied EA source to $EXPERTS/Mt5ArchBridge.mq5"
 # Verify deploy (gating for install path)
@@ -72,6 +74,12 @@ fi
 if ! grep -q 'TRADE_ACTION_SLTP' "$INCLUDE_DIR/DeskOrderBridge.mqh"; then
   die "DeskOrderBridge.mqh missing TRADE_ACTION_SLTP (position modify)"
 fi
+if ! grep -q '#include <DeskControl.mqh>' "$INCLUDE_DIR/DeskOrderBridge.mqh"; then
+  die "DeskOrderBridge.mqh missing DeskControl include"
+fi
+if [[ ! -f "$INCLUDE_DIR/DeskControl.mqh" ]]; then
+  die "DeskControl.mqh missing from Include/"
+fi
 if ! grep -q 'WriteOrders' "$INCLUDE_DIR/FileBridgeSnapshots.mqh"; then
   die "FileBridgeSnapshots.mqh missing WriteOrders (OrdersTotal dump)"
 fi
@@ -88,24 +96,39 @@ info "Deployed EA has timer + OnTick + connection fields"
 
 EX5="$EXPERTS/Mt5ArchBridge.ex5"
 LOG="$EXPERTS/Mt5ArchBridge.log"
+CAND_MQ5="$EXPERTS/Mt5ArchBridge.candidate.mq5"
+CAND_EX5="$EXPERTS/Mt5ArchBridge.candidate.ex5"
+CAND_LOG="$EXPERTS/Mt5ArchBridge.candidate.log"
+cleanup_candidate() {
+  rm -f "$CAND_MQ5" "$CAND_EX5" "$CAND_LOG"
+}
+trap cleanup_candidate EXIT
 if [[ -z "$METAEDITOR" ]]; then
   warn "MetaEditor64.exe missing — source deployed; compile with F7 when MetaEditor is available"
 else
-  info "Compiling with MetaEditor..."
-  # Drop stale binary so we never report an old ex5 as success
-  rm -f "$EX5"
+  info "Compiling candidate with MetaEditor (old ex5 stays in place until success)..."
+  cp -f "$SRC" "$CAND_MQ5"
   (
     cd "$EXPERTS"
-    wine "$METAEDITOR" /compile:"Mt5ArchBridge.mq5" /log 2>/dev/null || true
+    wine "$METAEDITOR" /compile:"Mt5ArchBridge.candidate.mq5" /log 2>/dev/null || true
   ) &
   compile_pid=$!
   for _ in $(seq 1 40); do
-    if [[ -f "$EX5" ]]; then
+    if [[ -f "$CAND_EX5" ]]; then
       break
     fi
     sleep 0.5
   done
   wait "$compile_pid" 2>/dev/null || true
+  if [[ ! -f "$CAND_EX5" ]]; then
+    [[ -f "$CAND_LOG" ]] && { info "compile log:"; iconv -f UTF-16 -t UTF-8 "$CAND_LOG" 2>/dev/null | tail -30 || tr -d '\000' <"$CAND_LOG" | tail -30; }
+    die "candidate compile failed — old ex5 preserved; open MetaEditor and compile Mt5ArchBridge.mq5 (F7)"
+  fi
+  if [[ "$CAND_EX5" -ot "$CAND_MQ5" ]]; then
+    die "candidate ex5 is older than candidate mq5 — old ex5 preserved"
+  fi
+  mv -f "$CAND_EX5" "$EX5"
+  info "Compiled OK: $EX5 ($(stat -c%s "$EX5") bytes)"
 fi
 
 if [[ -f "$EX5" ]]; then
@@ -114,7 +137,7 @@ if [[ -f "$EX5" ]]; then
     warn "ex5 is older than mq5 — compile may have failed; open MetaEditor and F7"
     [[ -f "$LOG" ]] && { info "compile log:"; iconv -f UTF-16 -t UTF-8 "$LOG" 2>/dev/null | tail -20 || tr -d '\000' <"$LOG" | tail -20; }
   else
-    info "Compiled OK: $EX5 ($(stat -c%s "$EX5") bytes)"
+    info "Deployed binary: $EX5 ($(stat -c%s "$EX5") bytes)"
   fi
 else
   warn "ex5 not found yet — open MetaEditor and compile manually (F7) if needed"

@@ -352,7 +352,7 @@ def test_flatten_bar_is_always_visible() -> None:
     assert "TRADE_RETCODE_INVALID_STOPS" in (
         ROOT / "mql5" / "Include" / "DeskOrderBridge.mqh"
     ).read_text(encoding="utf-8")
-    assert 'BRIDGE_VERSION "1.29"' in (ROOT / "mql5" / "Mt5ArchBridge.mq5").read_text(
+    assert 'BRIDGE_VERSION "1.30"' in (ROOT / "mql5" / "Mt5ArchBridge.mq5").read_text(
         encoding="utf-8"
     )
     ticket_src = (DESK / "src" / "components" / "desk" / "trade-ticket.tsx").read_text(

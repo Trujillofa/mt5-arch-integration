@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 EA = ROOT / "mql5" / "Mt5ArchBridge.mq5"
 SNAPSHOTS = ROOT / "mql5" / "Include" / "FileBridgeSnapshots.mqh"
 RO_EA = ROOT / "mql5" / "Mt5ArchBridgeReadOnly.mq5"
+INSTALL_BRIDGE = ROOT / "scripts" / "06-install-file-bridge.sh"
+INSTALL_ALL = ROOT / "scripts" / "18-install-forex-indicator.sh"
 
 
 @pytest.fixture(scope="module")
@@ -39,7 +41,7 @@ def test_property_version_matches_bridge_version_define(source: str) -> None:
 def test_oninit_print_uses_the_define_not_a_literal(source: str) -> None:
     """A literal here is exactly the drift that shipped v1.23 twice."""
     assert 'WRITER v" + BRIDGE_VERSION' in source
-    assert not re.search(r'WRITER v\d+\.\d+', source), "hardcoded version in OnInit print"
+    assert not re.search(r"WRITER v\d+\.\d+", source), "hardcoded version in OnInit print"
 
 
 def test_heartbeat_writes_the_version_field() -> None:
@@ -61,7 +63,7 @@ def test_heartbeat_writes_the_version_field() -> None:
 
 def test_readonly_ea_is_snapshot_only() -> None:
     text = RO_EA.read_text(encoding="utf-8")
-    assert '#include <FileBridgeSnapshots.mqh>' in text
+    assert "#include <FileBridgeSnapshots.mqh>" in text
     assert "#include <DeskOrderBridge" not in text
     assert "OrderSend(" not in text
     assert "OrderSend" not in text
@@ -84,3 +86,24 @@ def test_min_deal_dump_version_is_not_ahead_of_the_ea(source: str) -> None:
     assert define is not None
     ea_version = tuple(int(p) for p in define.group(1).split("."))
     assert ea_version >= MIN_DEAL_DUMP_VERSION
+
+
+def test_bridge_installer_deploys_desk_control() -> None:
+    text = INSTALL_BRIDGE.read_text(encoding="utf-8")
+    assert "mql5/Include/DeskControl.mqh" in text
+    assert "DeskOrderBridge.mqh missing DeskControl include" in text
+    assert "DeskControl.mqh missing from Include/" in text
+
+
+def test_bridge_installer_compiles_candidate_before_replacing() -> None:
+    text = INSTALL_BRIDGE.read_text(encoding="utf-8")
+    assert "Mt5ArchBridge.candidate.mq5" in text
+    assert "Mt5ArchBridge.candidate.ex5" in text
+    assert 'rm -f "$EX5"' not in text, "installer must not delete the live ex5 before compile"
+    assert 'mv -f "$CAND_EX5" "$EX5"' in text
+    assert "old ex5 preserved" in text
+
+
+def test_bulk_installer_deploys_desk_control() -> None:
+    text = INSTALL_ALL.read_text(encoding="utf-8")
+    assert "mql5/Include/DeskControl.mqh" in text
