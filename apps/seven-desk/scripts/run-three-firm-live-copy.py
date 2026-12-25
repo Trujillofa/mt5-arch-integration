@@ -193,10 +193,14 @@ def control_present(firm: dict) -> bool:
     return False
 
 
+class ControlBlocked(RuntimeError):
+    pass
+
+
 def write_request(firm: dict, action: str, request_id: str) -> Path:
-    if control_present(firm):
-        raise SystemExit(
-            f"control.json is present for {firm['prefix'].name}; refusing manual live order"
+    if action == "open" and control_present(firm):
+        raise ControlBlocked(
+            f"control.json is present for {firm['prefix'].name}; refusing manual live open"
         )
     bdir = brand_dir(firm)
     files = bdir / "MQL5/Files/mt5_arch"
@@ -291,9 +295,21 @@ def wait_result(files: Path, timeout: float = 35) -> dict:
 
 def run_action(name: str, firm: dict, action: str) -> dict:
     assert_allowed(firm["prefix"])
-    compile_script(firm)
     request_id = f"{name}-{action}-{int(time.time())}"
-    files = write_request(firm, action, request_id)
+    try:
+        files = write_request(firm, action, request_id)
+    except ControlBlocked as exc:
+        result = {
+            "ok": False,
+            "stage": "control",
+            "reason": str(exc),
+            "firm": name,
+            "role": firm["role"],
+            "action": action,
+        }
+        print(f"  {name} {action}: blocked — {exc}")
+        return result
+    compile_script(firm)
     ini = write_ini(firm)
     stopped = stop_prefix(firm["prefix"])
     bdir = brand_dir(firm)
@@ -352,6 +368,10 @@ def wait_snapshots(timeout: float = 40) -> None:
 
 
 def main() -> int:
+    blocked = [name for name, firm in FIRMS.items() if control_present(firm)]
+    if blocked:
+        print(f"control.json present for {', '.join(blocked)} — refusing all live opens")
+        return 2
     print("ensuring WSF / FTMO / FundedNext terminals (not Vantage/FP)")
     for firm in FIRMS.values():
         start_background(firm)
@@ -360,15 +380,16 @@ def main() -> int:
 
     print("MASTER open: FTMO")
     master = run_action("ftmo", FIRMS["ftmo"], "open")
-    if not master.get("ok"):
-        print("master open failed — not sending copies")
-        return 1
 
-    print("COPY open: WSF then FundedNext")
-    copies = [
-        run_action("wsf", FIRMS["wsf"], "open"),
-        run_action("fundednext", FIRMS["fundednext"], "open"),
-    ]
+    if master.get("ok"):
+        print("COPY open: WSF then FundedNext")
+        copies = [
+            run_action("wsf", FIRMS["wsf"], "open"),
+            run_action("fundednext", FIRMS["fundednext"], "open"),
+        ]
+    else:
+        print("master open failed — not sending copies")
+        copies = []
     print("CLOSE all (min-lot test, do not leave challenge positions)")
     closes = []
     for name in ("ftmo", "wsf", "fundednext"):

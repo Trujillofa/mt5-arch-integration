@@ -349,6 +349,7 @@ def test_flatten_bar_is_always_visible() -> None:
     wsf_live = WSF_LIVE.read_text(encoding="utf-8")
     assert "commonBridgeDirs(paths.prefix)" in wsf_live
     assert "controlPresentInDirs" in wsf_live
+    assert "needsMarketSltp: marketNeedsSltpVersion(parsed)" in wsf_live
     assert "live US30 requires sl > 0" in GUARDS.read_text(encoding="utf-8")
     assert "DeskOrdEnsureOpenSltp" in (ROOT / "mql5" / "Include" / "DeskOrderBridge.mqh").read_text(
         encoding="utf-8"

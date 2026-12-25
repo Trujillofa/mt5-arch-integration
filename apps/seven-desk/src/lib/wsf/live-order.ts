@@ -16,6 +16,7 @@ import {
   disconnectedOrderReason,
   eaNotReadyReason,
   inFlightOrphanReason,
+  marketNeedsSltpVersion,
   oneshotChartSymbol,
   parseBridgeReadonly,
   parseBridgeVersion,
@@ -714,6 +715,7 @@ export async function executeWsfLiveOrder(
     algoAllowed: identity.algoAllowed,
     readonly: parseBridgeReadonly(hbText),
     action: parsed.action,
+    needsMarketSltp: marketNeedsSltpVersion(parsed),
     controlPresent: controlPresentInDirs([
       paths.bridgeDir,
       ...commonBridgeDirs(paths.prefix),
