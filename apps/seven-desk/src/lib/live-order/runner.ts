@@ -35,6 +35,7 @@ import {
   withDeadline,
 } from "@/lib/live-order/guards";
 import { runWineUntil, sleep } from "@/lib/live-order/wine-oneshot";
+import { commonBridgeDirs, controlPresentInDirs } from "@/lib/live-order/common-bridge";
 import {
   ALPHACAPITAL_BRAND_INSTALLS,
   ALPHACAPITAL_EXPECTED_LOGIN,
@@ -317,22 +318,6 @@ function pathsFor(firm: FirmSpec) {
     bridgeDir,
     extraBridgeDirs: commonBridgeDirs(firm.prefix),
   };
-}
-
-function commonBridgeDirs(prefix: string): string[] {
-  const users = join(prefix, "drive_c", "users");
-  const out: string[] = [];
-  if (!existsSync(users)) return out;
-  try {
-    for (const name of readdirSync(users)) {
-      out.push(
-        join(users, name, "AppData", "Roaming", "MetaQuotes", "Terminal", "Common", "Files", "mt5_arch")
-      );
-    }
-  } catch {
-    return out;
-  }
-  return out;
 }
 
 function quotesReady(brandDir: string, symbol: string): boolean {
@@ -910,6 +895,7 @@ export async function executeDeskLiveOrder(
     readonly: readHeartbeatReadonly(paths),
     action: parsed.action,
     needsMarketSltp: marketNeedsSltpVersion(parsed),
+    controlPresent: controlPresentInDirs([paths.bridgeDir, ...paths.extraBridgeDirs]),
   });
   if (eaBlocked) {
     return {

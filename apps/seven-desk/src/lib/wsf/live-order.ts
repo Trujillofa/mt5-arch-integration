@@ -16,6 +16,7 @@ import {
   disconnectedOrderReason,
   eaNotReadyReason,
   inFlightOrphanReason,
+  marketNeedsSltpVersion,
   oneshotChartSymbol,
   parseBridgeReadonly,
   parseBridgeVersion,
@@ -28,6 +29,7 @@ import {
   withDeadline,
 } from "@/lib/live-order/guards";
 import { runWineUntil, sleep } from "@/lib/live-order/wine-oneshot";
+import { commonBridgeDirs, controlPresentInDirs } from "@/lib/live-order/common-bridge";
 import {
   WSF_EXPECTED_LOGIN,
   WSF_LIVE_CONFIRM,
@@ -713,6 +715,11 @@ export async function executeWsfLiveOrder(
     algoAllowed: identity.algoAllowed,
     readonly: parseBridgeReadonly(hbText),
     action: parsed.action,
+    needsMarketSltp: marketNeedsSltpVersion(parsed),
+    controlPresent: controlPresentInDirs([
+      paths.bridgeDir,
+      ...commonBridgeDirs(paths.prefix),
+    ]),
   });
   if (eaBlocked) {
     return {

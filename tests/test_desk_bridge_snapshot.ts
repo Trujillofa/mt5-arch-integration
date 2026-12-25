@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readBridgeOrderResult, readBridgeSnapshotFromDirs } from "../apps/seven-desk/src/lib/bridge-orders-read.ts";
 import { wsfSnapshotProvenance } from "../apps/seven-desk/src/lib/wsf/provenance.ts";
+import {
+  commonBridgeDirs,
+  controlPresentInDirs,
+} from "../apps/seven-desk/src/lib/live-order/common-bridge.ts";
 import { validateDestinationBrokerSnapshot } from "../apps/seven-desk/src/lib/ftmo/follow-execute.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "seven-desk-bridge-"));
@@ -279,6 +283,17 @@ assert.deepEqual(
   }),
   { complete: false, issues: ["mixed_snapshot_identity"] }
 );
+
+const commonPrefix = mkdtempSync(join(tmpdir(), "seven-desk-common-"));
+const commonDir = join(
+  commonPrefix,
+  "drive_c/users/test/AppData/Roaming/MetaQuotes/Terminal/Common/Files/mt5_arch"
+);
+mkdirSync(commonDir, { recursive: true });
+writeFileSync(join(commonDir, "control.json"), '{"inhibited":true}\n');
+assert.deepEqual(commonBridgeDirs(commonPrefix), [commonDir]);
+assert.equal(controlPresentInDirs(commonBridgeDirs(commonPrefix)), true);
+rmSync(commonPrefix, { recursive: true, force: true });
 
 rmSync(dir, { recursive: true, force: true });
 console.log("test_desk_bridge_snapshot ok");

@@ -345,6 +345,11 @@ def test_flatten_bar_is_always_visible() -> None:
     assert "alphaModifyBlocked" in GUARDS.read_text(encoding="utf-8")
     assert "MIN_DESK_MODIFY_VERSION = [1, 27]" in GUARDS.read_text(encoding="utf-8")
     assert "MIN_DESK_MARKET_SLTP_VERSION = [1, 28]" in GUARDS.read_text(encoding="utf-8")
+    assert "MIN_DESK_CONTROL_VERSION = [1, 30]" in GUARDS.read_text(encoding="utf-8")
+    wsf_live = WSF_LIVE.read_text(encoding="utf-8")
+    assert "commonBridgeDirs(paths.prefix)" in wsf_live
+    assert "controlPresentInDirs" in wsf_live
+    assert "needsMarketSltp: marketNeedsSltpVersion(parsed)" in wsf_live
     assert "live US30 requires sl > 0" in GUARDS.read_text(encoding="utf-8")
     assert "DeskOrdEnsureOpenSltp" in (ROOT / "mql5" / "Include" / "DeskOrderBridge.mqh").read_text(
         encoding="utf-8"
