@@ -3,6 +3,7 @@
 
 Never touches ~/.mt5-vantage or ~/.mt5-fpmarkets. No passwords printed.
 """
+
 from __future__ import annotations
 
 import json
@@ -178,7 +179,25 @@ def compile_script(firm: dict) -> None:
         raise SystemExit(f"compile failed for {firm['prefix'].name}")
 
 
+def control_present(firm: dict) -> bool:
+    bdir = brand_dir(firm)
+    files = bdir / "MQL5/Files/mt5_arch/control.json"
+    if files.exists():
+        return True
+    users = firm["prefix"] / "drive_c/users"
+    if users.is_dir():
+        for user in users.iterdir():
+            common = user / "AppData/Roaming/MetaQuotes/Terminal/Common/Files/mt5_arch/control.json"
+            if common.exists():
+                return True
+    return False
+
+
 def write_request(firm: dict, action: str, request_id: str) -> Path:
+    if control_present(firm):
+        raise SystemExit(
+            f"control.json is present for {firm['prefix'].name}; refusing manual live order"
+        )
     bdir = brand_dir(firm)
     files = bdir / "MQL5/Files/mt5_arch"
     files.mkdir(parents=True, exist_ok=True)
@@ -236,8 +255,7 @@ def write_ini(firm: dict) -> Path:
     if password:
         common.insert(3, f"Password={password}")
     text = (
-        "\n".join(common)
-        + "\n[Charts]\nMaxBars=100000\nPreloadCharts=1\n"
+        "\n".join(common) + "\n[Charts]\nMaxBars=100000\nPreloadCharts=1\n"
         "[Experts]\nAllowLiveTrading=1\nEnabled=1\nAccount=1\nProfile=1\n"
         "[StartUp]\n"
         f"Script={SCRIPT}\n"
