@@ -910,6 +910,9 @@ export async function executeDeskLiveOrder(
     readonly: readHeartbeatReadonly(paths),
     action: parsed.action,
     needsMarketSltp: marketNeedsSltpVersion(parsed),
+    controlPresent: [paths.bridgeDir, ...paths.extraBridgeDirs].some((dir) =>
+      existsSync(join(dir, "control.json"))
+    ),
   });
   if (eaBlocked) {
     return {

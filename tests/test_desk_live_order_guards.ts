@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   LIVE_ORDER_VOLUME_HARD_MAX,
+  MIN_DESK_CONTROL_VERSION,
   MIN_DESK_MARKET_SLTP_VERSION,
   MIN_DESK_MODIFY_VERSION,
   alphaModifyBlocked,
@@ -847,6 +848,40 @@ assert.equal(
     algoAllowed: true,
     action: "open",
     needsMarketSltp: true,
+  }),
+  null
+);
+const controlReason = eaNotReadyReason({
+  heartbeatFresh: true,
+  version: [1, 29],
+  tradeAllowed: true,
+  algoAllowed: true,
+  action: "open",
+  controlPresent: true,
+});
+assert.ok(
+  controlReason?.includes(`v${MIN_DESK_CONTROL_VERSION.join(".")}`),
+  controlReason ?? "missing control version reason"
+);
+assert.equal(
+  eaNotReadyReason({
+    heartbeatFresh: true,
+    version: [1, 30],
+    tradeAllowed: true,
+    algoAllowed: true,
+    action: "open",
+    controlPresent: true,
+  }),
+  null
+);
+assert.equal(
+  eaNotReadyReason({
+    heartbeatFresh: true,
+    version: [1, 29],
+    tradeAllowed: true,
+    algoAllowed: true,
+    action: "close",
+    controlPresent: true,
   }),
   null
 );

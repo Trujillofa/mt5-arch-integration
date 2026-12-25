@@ -552,6 +552,8 @@ export const MIN_DESK_ORDER_VERSION = [1, 25] as const;
 export const MIN_DESK_MODIFY_VERSION = [1, 27] as const;
 /** Market DEAL with sl/tp + SLTP fallback needs v1.28. */
 export const MIN_DESK_MARKET_SLTP_VERSION = [1, 28] as const;
+/** control.json entry block needs v1.30. */
+export const MIN_DESK_CONTROL_VERSION = [1, 30] as const;
 
 export function marketNeedsSltpVersion(input: {
   action: LiveOrderAction | string;
@@ -835,6 +837,7 @@ export function eaNotReadyReason(input: {
   readonly?: boolean;
   action?: LiveOrderAction | string;
   needsMarketSltp?: boolean;
+  controlPresent?: boolean;
 }): string | null {
   if (!input.heartbeatFresh) {
     return "Mt5ArchBridge heartbeat is stale — refusing OrderSend (no wine one-shot fallback)";
@@ -854,6 +857,17 @@ export function eaNotReadyReason(input: {
     return (
       `Mt5ArchBridge v${shown} cannot in-process OrderSend — compile v${need}+ and reattach; ` +
       "not falling back to wine one-shot"
+    );
+  }
+  if (
+    input.controlPresent &&
+    (input.action === "open" || input.action === "scratch") &&
+    !versionAtLeast(input.version, MIN_DESK_CONTROL_VERSION)
+  ) {
+    const shown = input.version ? input.version.join(".") : "unknown";
+    return (
+      `control.json is present but Mt5ArchBridge v${shown} cannot enforce it — ` +
+      `compile v${MIN_DESK_CONTROL_VERSION.join(".")}+ and reattach`
     );
   }
   if (input.tradeAllowed === false) {

@@ -713,6 +713,7 @@ export async function executeWsfLiveOrder(
     algoAllowed: identity.algoAllowed,
     readonly: parseBridgeReadonly(hbText),
     action: parsed.action,
+    controlPresent: existsSync(join(paths.bridgeDir, "control.json")),
   });
   if (eaBlocked) {
     return {
